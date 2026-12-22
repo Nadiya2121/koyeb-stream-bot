@@ -2,6 +2,7 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import html
 import io
 import logging
 import os
@@ -16,7 +17,7 @@ from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from PIL import Image, ImageFilter
-from pyrogram import Client, filters
+from pyrogram import Client, enums, filters
 from pyrogram.errors import FloodWait
 from pyrogram.types import Message
 
@@ -30,9 +31,7 @@ BOT_TOKENS = [t.strip() for t in os.getenv("BOT_TOKENS", "").split(",") if t.str
 STORAGE_CHANNEL_ID = int(os.getenv("STORAGE_CHANNEL_ID", "0"))
 ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().lstrip("-").isdigit()}
 
-# VideoVault Main Server URL (e.g. https://your-videovault.com)
 MAIN_BASE_URL = os.getenv("MAIN_BASE_URL", "").rstrip("/")
-# Own Koyeb Public URL for anti-sleep self-ping (e.g. https://your-stream-bot.koyeb.app)
 SELF_PUBLIC_URL = os.getenv("SELF_PUBLIC_URL", "").rstrip("/")
 
 WORKER_SECRET = os.getenv("WORKER_SECRET", "change_this_super_secret")
@@ -138,14 +137,12 @@ async def start_clients():
             workers=8,
         )
         if i == 0:
-            # 1) Auto-sync when video is uploaded/forwarded to Stream Storage Channel
             @cli.on_message(filters.chat(STORAGE_CHANNEL_ID) & (filters.video | filters.document))
             async def on_channel_video(_client: Client, message: Message):
                 meta = parse_video_meta(message)
                 if meta:
                     await push_to_main([meta])
 
-            # 2) Admin sends/forwards video directly to Stream Bot DM
             @cli.on_message(filters.private & (filters.video | filters.document))
             async def on_private_admin_video(client: Client, message: Message):
                 uid = message.from_user.id if message.from_user else 0
@@ -159,9 +156,9 @@ async def start_clients():
                         await push_to_main([meta])
                         await message.reply_text(
                             f"✅ <b>Online Stream-এ যুক্ত হয়েছে!</b>\n"
-                            f"🎬 <b>Title:</b> {meta['title']}\n"
+                            f"🎬 <b>Title:</b> {html.escape(meta['title'])}\n"
                             f"🆔 <b>Msg ID:</b> <code>{meta['msg_id']}</code>",
-                            parse_mode="HTML",
+                            parse_mode=enums.ParseMode.HTML,
                         )
                 except Exception as ex:
                     await message.reply_text(f"❌ আপলোড ব্যর্থ: {ex}")
@@ -173,12 +170,12 @@ async def start_clients():
                     await message.reply_text("🎬 এই বটটি শুধুমাত্র ভিডিও স্ট্রিমিংয়ের জন্য ব্যবহৃত হয়।")
                     return
                 await message.reply_text(
-                    f"✅ <b>Stream Worker `{WORKER_ID}` Active</b>\n"
+                    f"✅ <b>Stream Worker <code>{html.escape(WORKER_ID)}</code> Active</b>\n"
                     f"🤖 Bot Pool: <b>{len(clients)}</b> টি\n"
                     f"💾 RAM: <b>{get_ram_mb()} MB</b>\n"
                     f"⏱️ Uptime: <b>{int(time.time() - start_time)}s</b>\n\n"
                     f"📤 নতুন ভিডিও যোগ করতে সরাসরি আমাকে বা Storage Channel-এ ভিডিও ফরওয়ার্ড করুন।",
-                    parse_mode="HTML",
+                    parse_mode=enums.ParseMode.HTML,
                 )
 
         await cli.start()
@@ -213,7 +210,7 @@ async def watchdog_loop():
 
 
 async def mutual_keep_alive_loop():
-    """Built-in anti-sleep (No UptimeRobot needed): pings self edge URL & Main server every 3 min."""
+    """Built-in anti-sleep (No UptimeRobot needed): pings self & Main server every 3 min."""
     await asyncio.sleep(25)
     while True:
         async with httpx.AsyncClient(timeout=10) as hc:
@@ -248,8 +245,9 @@ app = FastAPI(title="Koyeb Stream Worker", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_methods=["*"],
+    allow_methods=["GET", "HEAD", "POST", "OPTIONS"],
     allow_headers=["*"],
+    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
 )
 
 
@@ -285,7 +283,6 @@ async def hard_restart(secret: str = Query(...)):
 
 @app.post("/sys/upload-thumb")
 async def sys_upload_thumb(request: Request, secret: str = Query(...)):
-    """Saves Admin's custom thumbnail privately in Telegram Storage Channel."""
     if not hmac.compare_digest(secret, WORKER_SECRET):
         raise HTTPException(status_code=403, detail="Forbidden")
     body = await request.json()
@@ -392,7 +389,7 @@ async def get_thumb(
         raise HTTPException(status_code=429, detail="Retry")
 
 
-@app.get("/stream/{msg_id}")
+@app.api_route("/stream/{msg_id}", methods=["GET", "HEAD"])
 async def stream_video(
     request: Request,
     msg_id: int,
@@ -419,19 +416,38 @@ async def stream_video(
 
     range_header = request.headers.get("range")
     if range_header and range_header.startswith("bytes="):
-        part = range_header.replace("bytes=", "").split(",")[0].strip()
-        start_s, end_s = part.split("-", 1)
-        from_bytes = int(start_s) if start_s else 0
-        until_bytes = int(end_s) if end_s else file_size - 1
+        try:
+            part = range_header.replace("bytes=", "").split(",")[0].strip()
+            start_s, end_s = part.split("-", 1)
+            if start_s == "" and end_s != "":
+                from_bytes = max(0, file_size - int(end_s))
+                until_bytes = file_size - 1
+            else:
+                from_bytes = int(start_s) if start_s else 0
+                until_bytes = int(end_s) if end_s else file_size - 1
+        except ValueError:
+            return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
     else:
         from_bytes = 0
         until_bytes = file_size - 1
 
-    if from_bytes >= file_size or until_bytes >= file_size or from_bytes > until_bytes:
+    if from_bytes < 0 or from_bytes >= file_size or until_bytes < from_bytes:
         return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
 
     until_bytes = min(until_bytes, file_size - 1)
     content_length = until_bytes - from_bytes + 1
+
+    headers = {
+        "Content-Range": f"bytes {from_bytes}-{until_bytes}/{file_size}",
+        "Accept-Ranges": "bytes",
+        "Content-Length": str(content_length),
+        "Content-Disposition": "inline",
+        "Cache-Control": "no-store",
+    }
+    status_code = 206 if range_header else 200
+
+    if request.method == "HEAD":
+        return Response(status_code=status_code, media_type=mime_type, headers=headers)
 
     offset_chunks = from_bytes // CHUNK_SIZE
     first_part_cut = from_bytes % CHUNK_SIZE
@@ -459,12 +475,4 @@ async def stream_video(
         finally:
             client_loads[idx] = max(0, client_loads.get(idx, 1) - 1)
 
-    headers = {
-        "Content-Range": f"bytes {from_bytes}-{until_bytes}/{file_size}",
-        "Accept-Ranges": "bytes",
-        "Content-Length": str(content_length),
-        "Content-Disposition": "inline",
-        "Cache-Control": "no-store",
-    }
-    status_code = 206 if range_header else 200
     return StreamingResponse(byte_generator(), status_code=status_code, media_type=mime_type, headers=headers)

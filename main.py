@@ -38,7 +38,7 @@ WORKER_ID = os.getenv("WORKER_ID", "koyeb-1")
 
 CHUNK_SIZE = 1024 * 1024
 MAX_THUMB_CACHE = 180
-MAX_MSG_CACHE = 250
+MAX_MSG_CACHE = 400
 MAX_CHUNK_CACHE = 45
 MSG_TTL_SEC = 1800
 
@@ -46,7 +46,7 @@ clients: List[Client] = []
 client_loads: dict[int, int] = {}
 client_cooldowns: dict[int, float] = {}
 thumb_cache: OrderedDict[str, bytes] = OrderedDict()
-msg_cache: OrderedDict[int, tuple[float, Message]] = OrderedDict()
+msg_cache: OrderedDict[tuple[int, int], tuple[float, Message]] = OrderedDict()
 chunk_cache: OrderedDict[tuple[int, int], bytes] = OrderedDict()
 inflight_chunks: set[tuple[int, int]] = set()
 inflight_hot: set[int] = set()
@@ -81,24 +81,28 @@ def pick_client() -> tuple[int, Client]:
     return min(available, key=lambda x: client_loads.get(x[0], 0))
 
 
-async def get_cached_message(msg_id: int) -> tuple[int, Client, Message]:
+async def get_cached_message(msg_id: int, force_refresh: bool = False) -> tuple[int, Client, Message]:
+    """Always matches the cached Message with the exact bot index that fetched it."""
     now = time.time()
-    cached = msg_cache.get(msg_id)
-    if cached and (now - cached[0]) < MSG_TTL_SEC:
-        msg_cache.move_to_end(msg_id)
-        idx, cli = pick_client()
-        return idx, cli, cached[1]
-
     idx, cli = pick_client()
+    cache_key = (idx, msg_id)
+
+    if not force_refresh:
+        cached = msg_cache.get(cache_key)
+        if cached and (now - cached[0]) < MSG_TTL_SEC:
+            msg_cache.move_to_end(cache_key)
+            return idx, cli, cached[1]
+
     try:
         msg = await cli.get_messages(STORAGE_CHANNEL_ID, msg_id)
     except FloodWait as fw:
         client_cooldowns[idx] = time.time() + fw.value + 2
         idx, cli = pick_client()
+        cache_key = (idx, msg_id)
         msg = await cli.get_messages(STORAGE_CHANNEL_ID, msg_id)
 
     if msg and not msg.empty:
-        msg_cache[msg_id] = (now, msg)
+        msg_cache[cache_key] = (now, msg)
         if len(msg_cache) > MAX_MSG_CACHE:
             msg_cache.popitem(last=False)
     return idx, cli, msg
@@ -136,8 +140,10 @@ async def prefetch_chunk(msg_id: int, chunk_idx: int):
     except FloodWait as fw:
         if idx >= 0:
             client_cooldowns[idx] = time.time() + fw.value + 2
-    except Exception:
-        pass
+    except Exception as ex:
+        log.warning(f"Prefetch chunk error msg={msg_id} chunk={chunk_idx}: {ex}")
+        if idx >= 0:
+            msg_cache.pop((idx, msg_id), None)
     finally:
         if idx >= 0:
             client_loads[idx] = max(0, client_loads.get(idx, 1) - 1)
@@ -304,6 +310,7 @@ async def push_to_main(items: list[dict]):
 async def start_clients():
     global clients
     await stop_clients()
+    msg_cache.clear()
     new_clients = []
     for i, token in enumerate(BOT_TOKENS):
         cli = Client(
@@ -476,7 +483,6 @@ async def trigger_hot_upload(
 async def soft_reset(secret: str = Query(...)):
     if not hmac.compare_digest(secret, WORKER_SECRET):
         raise HTTPException(status_code=403, detail="Forbidden")
-    msg_cache.clear()
     await start_clients()
     return {"ok": True, "action": "soft_reset"}
 
@@ -583,6 +589,10 @@ async def get_thumb(
     except FloodWait as fw:
         client_cooldowns[idx] = time.time() + fw.value + 2
         raise HTTPException(status_code=429, detail="Retry")
+    except Exception as ex:
+        log.warning(f"Thumb fetch error msg={thumb_msg_id} bot={idx}: {ex}")
+        msg_cache.pop((idx, thumb_msg_id), None)
+        raise HTTPException(status_code=404, detail="Thumbnail unavailable")
 
 
 @app.api_route("/stream/{msg_id}", methods=["GET", "HEAD"])
@@ -645,6 +655,8 @@ async def stream_video(
     async def byte_generator():
         client_loads[idx] = client_loads.get(idx, 0) + 1
         cur = start_chunk
+        active_cli = cli
+        active_msg = msg
         try:
             while cur <= end_chunk:
                 cached_bytes = chunk_cache.get((msg_id, cur))
@@ -658,20 +670,41 @@ async def stream_video(
 
             if cur <= end_chunk:
                 rem_count = (end_chunk - cur) + 1
-                async for raw_chunk in cli.stream_media(msg, offset=cur, limit=rem_count):
-                    if not raw_chunk or cur > end_chunk:
-                        break
-                    ch_bytes = bytes(raw_chunk)
-                    put_chunk_cache(msg_id, cur, ch_bytes)
-                    s_cut = first_part_cut if cur == start_chunk else 0
-                    e_cut = last_part_cut if cur == end_chunk else len(ch_bytes)
-                    yield ch_bytes[s_cut:e_cut]
-                    cur += 1
+                try:
+                    async for raw_chunk in active_cli.stream_media(active_msg, offset=cur, limit=rem_count):
+                        if not raw_chunk or cur > end_chunk:
+                            break
+                        ch_bytes = bytes(raw_chunk)
+                        put_chunk_cache(msg_id, cur, ch_bytes)
+                        s_cut = first_part_cut if cur == start_chunk else 0
+                        e_cut = last_part_cut if cur == end_chunk else len(ch_bytes)
+                        yield ch_bytes[s_cut:e_cut]
+                        cur += 1
+                except Exception as stream_err:
+                    log.warning(f"Stream retry msg={msg_id} bot={idx}: {stream_err}")
+                    msg_cache.pop((idx, msg_id), None)
+                    # Refresh message with this exact bot and resume remaining chunks
+                    if cur <= end_chunk:
+                        fresh_msg = await active_cli.get_messages(STORAGE_CHANNEL_ID, msg_id)
+                        if fresh_msg and not fresh_msg.empty:
+                            msg_cache[(idx, msg_id)] = (time.time(), fresh_msg)
+                            rem2 = (end_chunk - cur) + 1
+                            async for raw_chunk in active_cli.stream_media(fresh_msg, offset=cur, limit=rem2):
+                                if not raw_chunk or cur > end_chunk:
+                                    break
+                                ch_bytes = bytes(raw_chunk)
+                                put_chunk_cache(msg_id, cur, ch_bytes)
+                                s_cut = first_part_cut if cur == start_chunk else 0
+                                e_cut = last_part_cut if cur == end_chunk else len(ch_bytes)
+                                yield ch_bytes[s_cut:e_cut]
+                                cur += 1
 
             if end_chunk + 1 < total_chunks:
                 asyncio.create_task(prefetch_chunk(msg_id, end_chunk + 1))
         except FloodWait as fw:
             client_cooldowns[idx] = time.time() + fw.value + 2
+        except Exception as e:
+            log.error(f"Stream fatal error msg={msg_id} bot={idx}: {e}")
         finally:
             client_loads[idx] = max(0, client_loads.get(idx, 1) - 1)
 

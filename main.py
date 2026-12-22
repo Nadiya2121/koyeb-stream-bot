@@ -19,7 +19,7 @@ from fastapi.responses import Response, StreamingResponse
 from PIL import Image, ImageFilter
 from pyrogram import Client, enums, filters
 from pyrogram.errors import FloodWait
-from pyrogram.types import Message
+from pyrogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 log = logging.getLogger("koyeb_stream_bot")
@@ -54,6 +54,16 @@ hot_sem = asyncio.Semaphore(1)
 start_time = time.time()
 sync_lock = asyncio.Lock()
 
+# Flood-Safe Queue, Album Buffer & /bundle Sessions
+dm_copy_queue: asyncio.Queue = asyncio.Queue()
+dm_trackers: dict[int, dict] = {}
+album_buffers: dict[tuple, dict] = {}
+bundle_sessions: dict[int, dict] = {}
+recently_copied_ids: dict[int, float] = {}
+_dm_worker_task: asyncio.Task | None = None
+_watchdog_task: asyncio.Task | None = None
+_keepalive_task: asyncio.Task | None = None
+
 
 def verify_token(token: str, exp: int, scope: str) -> bool:
     if exp < int(time.time()):
@@ -82,7 +92,6 @@ def pick_client() -> tuple[int, Client]:
 
 
 async def get_cached_message(msg_id: int, force_refresh: bool = False) -> tuple[int, Client, Message]:
-    """Always matches the cached Message with the exact bot index that fetched it."""
     now = time.time()
     idx, cli = pick_client()
     cache_key = (idx, msg_id)
@@ -295,16 +304,268 @@ def parse_video_meta(msg: Message) -> Optional[dict]:
     }
 
 
+def merge_clips_to_bundle(clips: list[dict], custom_title: str = "") -> dict:
+    first = clips[0]
+    thumb_clip = next((c for c in clips if c.get("has_thumb")), first)
+    all_tags = []
+    for c in clips:
+        for t in (c.get("tags") or []):
+            if t and t != "Latest" and t not in all_tags:
+                all_tags.append(t)
+    if not all_tags:
+        all_tags = ["Latest"]
+
+    parts = [
+        {
+            "msg_id": int(c["msg_id"]),
+            "duration": int(c.get("duration") or 0),
+            "file_size": int(c.get("file_size") or 0),
+        }
+        for c in clips
+    ]
+    total_dur = sum(p["duration"] for p in parts)
+    total_size = sum(p["file_size"] for p in parts)
+    title = (custom_title or first.get("title") or f"Bundle #{first['msg_id']}")[:120]
+
+    return {
+        "msg_id": int(first["msg_id"]),
+        "thumb_msg_id": int(thumb_clip.get("thumb_msg_id") or thumb_clip["msg_id"]),
+        "worker_id": WORKER_ID,
+        "title": title,
+        "tags": all_tags[:8],
+        "duration": total_dur,
+        "file_size": total_size,
+        "mime_type": first.get("mime_type", "video/mp4"),
+        "has_thumb": any(bool(c.get("has_thumb")) for c in clips),
+        "parts": parts,
+        "created_at": int(first.get("created_at") or time.time()),
+    }
+
+
 async def push_to_main(items: list[dict]):
     if not MAIN_BASE_URL or not items:
         return
     url = f"{MAIN_BASE_URL}/api/p/vip_stream_hub/ingest"
     try:
-        async with httpx.AsyncClient(timeout=15) as hc:
-            r = await hc.post(url, json={"worker_id": WORKER_ID, "items": items}, headers={"X-Worker-Secret": WORKER_SECRET})
-            log.info(f"Synced {len(items)} item(s) -> HTTP {r.status_code}")
+        async with httpx.AsyncClient(timeout=20) as hc:
+            for i in range(0, len(items), 40):
+                chunk = items[i:i + 40]
+                r = await hc.post(url, json={"worker_id": WORKER_ID, "items": chunk}, headers={"X-Worker-Secret": WORKER_SECRET})
+                log.info(f"Synced {len(chunk)} item(s) -> HTTP {r.status_code}")
     except Exception as e:
         log.error(f"Webhook sync error: {e}")
+
+
+def _mark_copied_id(mid: int):
+    now = time.time()
+    recently_copied_ids[mid] = now
+    if len(recently_copied_ids) > 1000:
+        cutoff = now - 120
+        for k in list(recently_copied_ids.keys()):
+            if recently_copied_ids[k] < cutoff:
+                recently_copied_ids.pop(k, None)
+
+
+async def _safe_copy_to_storage(src_msg: Message, tracker: dict | None = None) -> Message:
+    last_err = None
+    for attempt in range(6):
+        try:
+            copied = await src_msg.copy(STORAGE_CHANNEL_ID)
+            _mark_copied_id(copied.id)
+            return copied
+        except FloodWait as fw:
+            wait_s = max(2, int(fw.value)) + 2
+            log.warning(f"FloodWait during copy: sleeping {wait_s}s")
+            if tracker and tracker.get("status_msg") is not None:
+                try:
+                    await tracker["status_msg"].edit_text(
+                        f"⏳ <b>Telegram লিমিটের কারণে {wait_s} সেকেন্ড বিরতি...</b>\n"
+                        f"📦 সম্পন্ন: <b>{tracker['done']} / {tracker['total']}</b>",
+                        parse_mode=enums.ParseMode.HTML,
+                    )
+                except Exception:
+                    pass
+            await asyncio.sleep(wait_s)
+        except Exception as ex:
+            last_err = ex
+            if attempt >= 4:
+                raise
+            await asyncio.sleep(2.0)
+    if last_err:
+        raise last_err
+
+
+def _bundle_kb(cnt: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"✅ ১টি পোস্ট হিসেবে সেভ করুন ({cnt} ক্লিপ)", callback_data="bnd_save")],
+        [InlineKeyboardButton(text="❌ বাতিল করুন", callback_data="bnd_cancel")],
+    ])
+
+
+async def _update_bundle_status(cli: Client, uid: int):
+    sess = bundle_sessions.get(uid)
+    if not sess:
+        return
+    clips = sess["clips"]
+    tot_dur = sum(int(c.get("duration") or 0) for c in clips)
+    title_line = f"\n📝 <b>টাইটেল:</b> {html.escape(sess['title'])}" if sess.get("title") else "\n💡 <i>চাইলে এখনই নতুন টাইটেল মেসেজ করে লিখতে পারেন</i>"
+    txt = (
+        f"📦 <b>বান্ডেল মোড চালু আছে!</b>\n"
+        f"🎞️ যুক্ত ক্লিপ: <b>{len(clips)} টি</b> (মোট সময়: <b>{tot_dur} সে.</b>){title_line}\n\n"
+        f"সব ছোট ভিডিও পাঠানো শেষ হলে নিচের বাটনে চাপুন 👇"
+    )
+    kb = _bundle_kb(len(clips)) if clips else InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="❌ বাতিল করুন", callback_data="bnd_cancel")]
+    ])
+    sm = sess.get("status_msg")
+    try:
+        if sm is not None:
+            await sm.edit_text(txt, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
+            return
+    except Exception:
+        pass
+    try:
+        sess["status_msg"] = await cli.send_message(sess["chat_id"], txt, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
+    except Exception:
+        pass
+
+
+async def _flush_album_later(buf_key: tuple):
+    while True:
+        buf = album_buffers.get(buf_key)
+        if not buf:
+            return
+        elapsed = time.time() - buf["last_ts"]
+        if elapsed >= 2.5:
+            break
+        await asyncio.sleep(2.6 - elapsed)
+
+    buf = album_buffers.pop(buf_key, None)
+    if not buf or not buf["clips"]:
+        return
+
+    clips = sorted(buf["clips"], key=lambda x: x["msg_id"])
+    if len(clips) == 1:
+        await push_to_main(clips)
+    else:
+        bundled = merge_clips_to_bundle(clips)
+        await push_to_main([bundled])
+
+
+async def dm_upload_worker():
+    while True:
+        try:
+            first_job = await dm_copy_queue.get()
+            await asyncio.sleep(0.3)
+            jobs = [first_job]
+            while not dm_copy_queue.empty() and len(jobs) < 300:
+                jobs.append(dm_copy_queue.get_nowait())
+            jobs.sort(key=lambda j: (j["uid"], j["src_msg"].id))
+
+            for job in jobs:
+                uid = job["uid"]
+                src_msg: Message = job["src_msg"]
+                cli: Client = job["cli"]
+                trk = dm_trackers.get(uid)
+                is_bundle = job.get("is_bundle", False)
+                mgid = getattr(src_msg, "media_group_id", None)
+
+                if trk and trk["status_msg"] is None and trk["total"] > 1 and not is_bundle:
+                    try:
+                        trk["status_msg"] = await src_msg.reply_text(
+                            f"⏳ <b>{trk['total']}টি ভিডিও প্রসেস হচ্ছে...</b> (Flood-Safe মোড)",
+                            parse_mode=enums.ParseMode.HTML,
+                        )
+                    except Exception:
+                        pass
+
+                try:
+                    copied = await _safe_copy_to_storage(src_msg, trk)
+                    meta = parse_video_meta(src_msg)
+                    if meta:
+                        meta["msg_id"] = copied.id
+                        meta["thumb_msg_id"] = copied.id
+
+                        if is_bundle and uid in bundle_sessions:
+                            bundle_sessions[uid]["clips"].append(meta)
+                            await _update_bundle_status(cli, uid)
+                        elif mgid:
+                            bkey = ("dm", uid, str(mgid))
+                            if bkey not in album_buffers:
+                                album_buffers[bkey] = {"clips": [], "last_ts": time.time()}
+                                asyncio.create_task(_flush_album_later(bkey))
+                            album_buffers[bkey]["clips"].append(meta)
+                            album_buffers[bkey]["last_ts"] = time.time()
+                            if trk:
+                                trk["album_count"] = trk.get("album_count", 0) + 1
+                        else:
+                            if trk:
+                                trk["single_metas"].append(meta)
+                            else:
+                                await push_to_main([meta])
+
+                    if trk:
+                        trk["done"] += 1
+                except Exception as ex:
+                    log.error(f"DM copy job error msg={src_msg.id}: {ex}")
+                    if trk:
+                        trk["failed"] += 1
+
+                if trk and trk["status_msg"] is not None and not is_bundle:
+                    processed = trk["done"] + trk["failed"]
+                    if processed < trk["total"] and (time.time() - trk["last_edit"] >= 3.5 or processed % 5 == 0):
+                        try:
+                            await trk["status_msg"].edit_text(
+                                f"⏳ <b>ভিডিও প্রসেসিং চলছে...</b>\n"
+                                f"📦 সম্পন্ন: <b>{processed} / {trk['total']}</b> টি",
+                                parse_mode=enums.ParseMode.HTML,
+                            )
+                            trk["last_edit"] = time.time()
+                        except Exception:
+                            pass
+
+                # FloodWait এড়াতে নিরাপদ বিরতি
+                total_cur = trk["total"] if trk else 1
+                await asyncio.sleep(1.1 if total_cur > 4 else 0.45)
+                if trk and (trk["done"] + trk["failed"]) % 15 == 0 and not dm_copy_queue.empty():
+                    await asyncio.sleep(2.5)
+
+            # ব্যাচ শেষ হলে ফাইনাল সামারি ও sync
+            if dm_copy_queue.empty():
+                await asyncio.sleep(0.4)
+                for uid_k, trk in list(dm_trackers.items()):
+                    if (trk["done"] + trk["failed"]) >= trk["total"] and (time.time() - trk["last_ts"]) >= 0.8:
+                        dm_trackers.pop(uid_k, None)
+                        metas = trk.get("single_metas") or []
+                        if metas:
+                            await push_to_main(metas)
+                        if not trk.get("has_bundle_only"):
+                            alb_n = trk.get("album_count", 0)
+                            fail_n = trk["failed"]
+                            if trk["done"] == 1 and len(metas) == 1:
+                                m0 = metas[0]
+                                msg_txt = (
+                                    f"✅ <b>Online Stream-এ যুক্ত হয়েছে!</b>\n"
+                                    f"🎬 <b>Title:</b> {html.escape(m0['title'])}\n"
+                                    f"🆔 <b>Msg ID:</b> <code>{m0['msg_id']}</code>"
+                                )
+                            else:
+                                alb_note = f"\n🎞️ অ্যালবাম ক্লিপ (১ পোস্টে বান্ডেল): <b>{alb_n} টি</b>" if alb_n else ""
+                                fail_note = f"\n⚠️ ব্যর্থ: <b>{fail_n} টি</b>" if fail_n else ""
+                                msg_txt = (
+                                    f"✅ <b>বাল্ক আপলোড সম্পন্ন!</b>\n"
+                                    f"📦 মোট সেভ হয়েছে: <b>{trk['done']} টি</b> ভিডিও{alb_note}{fail_note}"
+                                )
+                            try:
+                                if trk["status_msg"] is not None:
+                                    await trk["status_msg"].edit_text(msg_txt, parse_mode=enums.ParseMode.HTML)
+                                elif trk.get("last_msg"):
+                                    await trk["last_msg"].reply_text(msg_txt, parse_mode=enums.ParseMode.HTML)
+                            except Exception:
+                                pass
+        except Exception as e:
+            log.error(f"dm_upload_worker error: {e}")
+            await asyncio.sleep(1.5)
 
 
 async def start_clients():
@@ -325,29 +586,128 @@ async def start_clients():
         if i == 0:
             @cli.on_message(filters.chat(STORAGE_CHANNEL_ID) & (filters.video | filters.document))
             async def on_channel_video(_client: Client, message: Message):
+                if message.id in recently_copied_ids:
+                    return
                 meta = parse_video_meta(message)
-                if meta:
+                if not meta:
+                    return
+                mgid = getattr(message, "media_group_id", None)
+                if mgid:
+                    bkey = ("ch", STORAGE_CHANNEL_ID, str(mgid))
+                    if bkey not in album_buffers:
+                        album_buffers[bkey] = {"clips": [], "last_ts": time.time()}
+                        asyncio.create_task(_flush_album_later(bkey))
+                    album_buffers[bkey]["clips"].append(meta)
+                    album_buffers[bkey]["last_ts"] = time.time()
+                else:
                     await push_to_main([meta])
+
+            @cli.on_message(filters.command(["bundle"]) & filters.private)
+            async def cmd_bundle(client: Client, message: Message):
+                uid = message.from_user.id if message.from_user else 0
+                if ADMIN_IDS and uid not in ADMIN_IDS:
+                    return
+                parts = (message.text or "").split(maxsplit=1)
+                custom_title = parts[1].strip()[:120] if len(parts) > 1 else ""
+                bundle_sessions[uid] = {
+                    "active": True,
+                    "title": custom_title,
+                    "clips": [],
+                    "chat_id": message.chat.id,
+                    "status_msg": None,
+                }
+                await _update_bundle_status(client, uid)
+
+            @cli.on_message(filters.command(["donebundle"]) & filters.private)
+            async def cmd_done_bundle(_client: Client, message: Message):
+                uid = message.from_user.id if message.from_user else 0
+                if ADMIN_IDS and uid not in ADMIN_IDS:
+                    return
+                sess = bundle_sessions.get(uid)
+                if not sess or not sess["clips"]:
+                    await message.reply_text("⚠️ বান্ডেলে এখনো কোনো ভিডিও দেওয়া হয়নি! প্রথমে `/bundle` দিয়ে ভিডিও পাঠান।")
+                    return
+                clips = sess["clips"]
+                bundled = merge_clips_to_bundle(clips, sess.get("title", ""))
+                bundle_sessions.pop(uid, None)
+                await push_to_main([bundled])
+                await message.reply_text(
+                    f"🎉 <b>বান্ডেল পোস্ট সেভ হয়েছে!</b>\n"
+                    f"🎬 <b>Title:</b> {html.escape(bundled['title'])}\n"
+                    f"🎞️ <b>মোট ক্লিপ:</b> {len(clips)} টি (মোট {bundled['duration']} সে.)",
+                    parse_mode=enums.ParseMode.HTML,
+                )
+
+            @cli.on_callback_query(filters.regex(r"^bnd_"))
+            async def cb_bundle_actions(_client: Client, call: CallbackQuery):
+                uid = call.from_user.id if call.from_user else 0
+                if ADMIN_IDS and uid not in ADMIN_IDS:
+                    await call.answer("Admin only", show_alert=True)
+                    return
+                act = call.data
+                if act == "bnd_cancel":
+                    bundle_sessions.pop(uid, None)
+                    await call.message.edit_text("🗑️ বান্ডেল মোড বাতিল করা হয়েছে।")
+                    await call.answer("বাতিল হয়েছে")
+                    return
+                if act == "bnd_save":
+                    sess = bundle_sessions.get(uid)
+                    if not sess or not sess["clips"]:
+                        await call.answer("⚠️ অন্তত ১টি ভিডিও পাঠান!", show_alert=True)
+                        return
+                    clips = sess["clips"]
+                    bundled = merge_clips_to_bundle(clips, sess.get("title", ""))
+                    bundle_sessions.pop(uid, None)
+                    await push_to_main([bundled])
+                    await call.message.edit_text(
+                        f"🎉 <b>বান্ডেল পোস্ট সেভ হয়েছে!</b>\n"
+                        f"🎬 <b>Title:</b> {html.escape(bundled['title'])}\n"
+                        f"🎞️ <b>মোট ক্লিপ:</b> {len(clips)} টি (মোট {bundled['duration']} সে.)",
+                        parse_mode=enums.ParseMode.HTML,
+                    )
+                    await call.answer("✅ সেভ হয়েছে!")
 
             @cli.on_message(filters.private & (filters.video | filters.document))
             async def on_private_admin_video(client: Client, message: Message):
                 uid = message.from_user.id if message.from_user else 0
                 if ADMIN_IDS and uid not in ADMIN_IDS:
                     return
-                try:
-                    copied = await message.copy(STORAGE_CHANNEL_ID)
-                    full_msg = await client.get_messages(STORAGE_CHANNEL_ID, copied.id)
-                    meta = parse_video_meta(full_msg)
-                    if meta:
-                        await push_to_main([meta])
-                        await message.reply_text(
-                            f"✅ <b>Online Stream-এ যুক্ত হয়েছে!</b>\n"
-                            f"🎬 <b>Title:</b> {html.escape(meta['title'])}\n"
-                            f"🆔 <b>Msg ID:</b> <code>{meta['msg_id']}</code>",
-                            parse_mode=enums.ParseMode.HTML,
-                        )
-                except Exception as ex:
-                    await message.reply_text(f"❌ আপলোড ব্যর্থ: {ex}")
+                if message.document and not (message.document.mime_type or "").startswith("video/"):
+                    return
+
+                is_bundle = uid in bundle_sessions
+                if not is_bundle:
+                    trk = dm_trackers.get(uid)
+                    if trk is None:
+                        trk = {
+                            "total": 0,
+                            "done": 0,
+                            "failed": 0,
+                            "album_count": 0,
+                            "single_metas": [],
+                            "status_msg": None,
+                            "last_msg": message,
+                            "last_ts": time.time(),
+                            "last_edit": 0.0,
+                        }
+                        dm_trackers[uid] = trk
+                    trk["total"] += 1
+                    trk["last_ts"] = time.time()
+                    trk["last_msg"] = message
+
+                dm_copy_queue.put_nowait({
+                    "uid": uid,
+                    "src_msg": message,
+                    "cli": client,
+                    "is_bundle": is_bundle,
+                })
+
+            @cli.on_message(filters.private & filters.text & ~filters.command(["start", "status", "bundle", "donebundle"]))
+            async def on_bundle_title_text(client: Client, message: Message):
+                uid = message.from_user.id if message.from_user else 0
+                if uid in bundle_sessions and (not ADMIN_IDS or uid in ADMIN_IDS):
+                    bundle_sessions[uid]["title"] = (message.text or "").strip()[:120]
+                    await _update_bundle_status(client, uid)
 
             @cli.on_message(filters.command(["start", "status"]) & filters.private)
             async def cmd_status(_client: Client, message: Message):
@@ -359,7 +719,8 @@ async def start_clients():
                     f"✅ <b>Stream Worker <code>{html.escape(WORKER_ID)}</code> Active</b>\n"
                     f"🤖 Bot Pool: <b>{len(clients)}</b> টি\n"
                     f"💾 RAM: <b>{get_ram_mb()} MB</b> | Chunks Cached: <b>{len(chunk_cache)}</b>\n"
-                    f"⏱️ Uptime: <b>{int(time.time() - start_time)}s</b>",
+                    f"⏱️ Uptime: <b>{int(time.time() - start_time)}s</b>\n\n"
+                    f"📦 একসাথে ছোট ক্লিপ ১ পোস্ট করতে লিখুন: <code>/bundle</code>",
                     parse_mode=enums.ParseMode.HTML,
                 )
 
@@ -412,15 +773,21 @@ async def mutual_keep_alive_loop():
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    global _dm_worker_task, _watchdog_task, _keepalive_task
     if not API_ID or not API_HASH or not BOT_TOKENS or not STORAGE_CHANNEL_ID:
         log.error("Missing required ENV: API_ID, API_HASH, BOT_TOKENS, STORAGE_CHANNEL_ID")
     else:
         await start_clients()
-    t_watch = asyncio.create_task(watchdog_loop())
-    t_alive = asyncio.create_task(mutual_keep_alive_loop())
+    if _dm_worker_task is None or _dm_worker_task.done():
+        _dm_worker_task = asyncio.create_task(dm_upload_worker())
+    if _watchdog_task is None or _watchdog_task.done():
+        _watchdog_task = asyncio.create_task(watchdog_loop())
+    if _keepalive_task is None or _keepalive_task.done():
+        _keepalive_task = asyncio.create_task(mutual_keep_alive_loop())
     yield
-    t_watch.cancel()
-    t_alive.cancel()
+    for t in (_dm_worker_task, _watchdog_task, _keepalive_task):
+        if t and not t.done():
+            t.cancel()
     await stop_clients()
 
 
@@ -525,18 +892,28 @@ async def sys_upload_thumb(request: Request, secret: str = Query(...)):
 async def sys_backfill(secret: str = Query(...), start_id: int = Query(1), end_id: int = Query(150)):
     if not hmac.compare_digest(secret, WORKER_SECRET):
         raise HTTPException(status_code=403, detail="Forbidden")
-    if end_id < start_id or (end_id - start_id) > 300:
-        raise HTTPException(status_code=400, detail="Max 300 messages per sync call")
+    if end_id < start_id or (end_id - start_id) > 600:
+        raise HTTPException(status_code=400, detail="Max 600 messages per sync call")
     async with sync_lock:
         _, cli = pick_client()
-        ids = list(range(start_id, end_id + 1))
-        msgs = await cli.get_messages(STORAGE_CHANNEL_ID, ids)
         items = []
-        for m in msgs:
-            if m and not m.empty:
-                meta = parse_video_meta(m)
-                if meta:
-                    items.append(meta)
+        cur = start_id
+        while cur <= end_id:
+            chunk_end = min(end_id, cur + 99)
+            ids = list(range(cur, chunk_end + 1))
+            try:
+                msgs = await cli.get_messages(STORAGE_CHANNEL_ID, ids)
+            except FloodWait as fw:
+                await asyncio.sleep(fw.value + 2)
+                msgs = await cli.get_messages(STORAGE_CHANNEL_ID, ids)
+            for m in msgs:
+                if m and not m.empty:
+                    meta = parse_video_meta(m)
+                    if meta:
+                        items.append(meta)
+            cur = chunk_end + 1
+            if cur <= end_id:
+                await asyncio.sleep(0.8)
         await push_to_main(items)
         return {"ok": True, "synced": len(items)}
 
@@ -683,7 +1060,6 @@ async def stream_video(
                 except Exception as stream_err:
                     log.warning(f"Stream retry msg={msg_id} bot={idx}: {stream_err}")
                     msg_cache.pop((idx, msg_id), None)
-                    # Refresh message with this exact bot and resume remaining chunks
                     if cur <= end_chunk:
                         fresh_msg = await active_cli.get_messages(STORAGE_CHANNEL_ID, msg_id)
                         if fresh_msg and not fresh_msg.empty:

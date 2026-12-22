@@ -38,13 +38,19 @@ WORKER_SECRET = os.getenv("WORKER_SECRET", "change_this_super_secret")
 WORKER_ID = os.getenv("WORKER_ID", "koyeb-1")
 
 CHUNK_SIZE = 1024 * 1024  # Exact 1 MiB chunk for Pyrogram stream_media
-MAX_THUMB_CACHE = 220
+MAX_THUMB_CACHE = 180
+MAX_MSG_CACHE = 250
+MAX_CHUNK_CACHE = 45      # ~45 MB RAM cap (safe for 512MB Koyeb Free Tier)
+MSG_TTL_SEC = 1800
 
 # ================= GLOBAL STATE =================
 clients: List[Client] = []
 client_loads: dict[int, int] = {}
 client_cooldowns: dict[int, float] = {}
 thumb_cache: OrderedDict[str, bytes] = OrderedDict()
+msg_cache: OrderedDict[int, tuple[float, Message]] = OrderedDict()
+chunk_cache: OrderedDict[tuple[int, int], bytes] = OrderedDict()
+inflight_chunks: set[tuple[int, int]] = set()
 start_time = time.time()
 sync_lock = asyncio.Lock()
 
@@ -77,6 +83,69 @@ def pick_client() -> tuple[int, Client]:
         raise HTTPException(status_code=503, detail="Stream bots reconnecting")
     idx, cli = min(available, key=lambda x: client_loads.get(x[0], 0))
     return idx, cli
+
+
+async def get_cached_message(msg_id: int) -> tuple[int, Client, Message]:
+    now = time.time()
+    cached = msg_cache.get(msg_id)
+    if cached and (now - cached[0]) < MSG_TTL_SEC:
+        msg_cache.move_to_end(msg_id)
+        idx, cli = pick_client()
+        return idx, cli, cached[1]
+
+    idx, cli = pick_client()
+    try:
+        msg = await cli.get_messages(STORAGE_CHANNEL_ID, msg_id)
+    except FloodWait as fw:
+        client_cooldowns[idx] = time.time() + fw.value + 2
+        idx, cli = pick_client()
+        msg = await cli.get_messages(STORAGE_CHANNEL_ID, msg_id)
+
+    if msg and not msg.empty:
+        msg_cache[msg_id] = (now, msg)
+        if len(msg_cache) > MAX_MSG_CACHE:
+            msg_cache.popitem(last=False)
+    return idx, cli, msg
+
+
+def put_chunk_cache(msg_id: int, chunk_idx: int, data: bytes):
+    if not data or len(data) > CHUNK_SIZE:
+        return
+    key = (msg_id, chunk_idx)
+    chunk_cache[key] = data
+    chunk_cache.move_to_end(key)
+    while len(chunk_cache) > MAX_CHUNK_CACHE:
+        chunk_cache.popitem(last=False)
+
+
+async def prefetch_chunk(msg_id: int, chunk_idx: int):
+    key = (msg_id, chunk_idx)
+    if chunk_idx < 0 or key in chunk_cache or key in inflight_chunks:
+        return
+    inflight_chunks.add(key)
+    idx = -1
+    try:
+        idx, cli, msg = await get_cached_message(msg_id)
+        media = (msg.video or msg.document) if msg else None
+        if not media:
+            return
+        total_chunks = (int(media.file_size) + CHUNK_SIZE - 1) // CHUNK_SIZE
+        if chunk_idx >= total_chunks:
+            return
+        client_loads[idx] = client_loads.get(idx, 0) + 1
+        async for ch in cli.stream_media(msg, offset=chunk_idx, limit=1):
+            if ch:
+                put_chunk_cache(msg_id, chunk_idx, bytes(ch))
+            break
+    except FloodWait as fw:
+        if idx >= 0:
+            client_cooldowns[idx] = time.time() + fw.value + 2
+    except Exception:
+        pass
+    finally:
+        if idx >= 0:
+            client_loads[idx] = max(0, client_loads.get(idx, 1) - 1)
+        inflight_chunks.discard(key)
 
 
 def parse_video_meta(msg: Message) -> Optional[dict]:
@@ -133,7 +202,7 @@ async def start_clients():
             api_hash=API_HASH,
             bot_token=token,
             in_memory=True,
-            no_updates=(i > 0),  # Only Bot 0 handles updates; others purely stream
+            no_updates=(i > 0),
             workers=8,
         )
         if i == 0:
@@ -172,7 +241,7 @@ async def start_clients():
                 await message.reply_text(
                     f"✅ <b>Stream Worker <code>{html.escape(WORKER_ID)}</code> Active</b>\n"
                     f"🤖 Bot Pool: <b>{len(clients)}</b> টি\n"
-                    f"💾 RAM: <b>{get_ram_mb()} MB</b>\n"
+                    f"💾 RAM: <b>{get_ram_mb()} MB</b> | Chunks Cached: <b>{len(chunk_cache)}</b>\n"
                     f"⏱️ Uptime: <b>{int(time.time() - start_time)}s</b>\n\n"
                     f"📤 নতুন ভিডিও যোগ করতে সরাসরি আমাকে বা Storage Channel-এ ভিডিও ফরওয়ার্ড করুন।",
                     parse_mode=enums.ParseMode.HTML,
@@ -197,7 +266,6 @@ async def stop_clients():
 
 
 async def watchdog_loop():
-    """Auto-heals disconnected Telegram clients without touching VideoVault main server."""
     while True:
         await asyncio.sleep(20)
         try:
@@ -210,7 +278,6 @@ async def watchdog_loop():
 
 
 async def mutual_keep_alive_loop():
-    """Built-in anti-sleep (No UptimeRobot needed): pings self & Main server every 3 min."""
     await asyncio.sleep(25)
     while True:
         async with httpx.AsyncClient(timeout=10) as hc:
@@ -241,7 +308,7 @@ async def lifespan(_app: FastAPI):
     await stop_clients()
 
 
-app = FastAPI(title="Koyeb Stream Worker", lifespan=lifespan)
+app = FastAPI(title="Koyeb Turbo Stream Worker", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -260,15 +327,35 @@ async def health():
         "bots_total": len(clients),
         "bots_connected": connected,
         "active_streams": sum(client_loads.values()),
+        "cached_chunks": len(chunk_cache),
         "ram_mb": get_ram_mb(),
         "uptime_sec": int(time.time() - start_time),
     }
+
+
+@app.post("/sys/prewarm/{msg_id}")
+async def prewarm_video(msg_id: int, secret: str = Query(...)):
+    """Preloads message metadata, first 2 chunks & tail chunk (MP4 moov atom) into RAM."""
+    if not hmac.compare_digest(secret, WORKER_SECRET):
+        raise HTTPException(status_code=403, detail="Forbidden")
+    _, _, msg = await get_cached_message(msg_id)
+    media = (msg.video or msg.document) if msg else None
+    if not media:
+        return {"ok": False}
+    last_chunk = max(0, (int(media.file_size) - 1) // CHUNK_SIZE)
+    asyncio.create_task(prefetch_chunk(msg_id, 0))
+    if last_chunk > 0:
+        asyncio.create_task(prefetch_chunk(msg_id, last_chunk))
+    if last_chunk > 1:
+        asyncio.create_task(prefetch_chunk(msg_id, 1))
+    return {"ok": True}
 
 
 @app.post("/sys/soft-reset")
 async def soft_reset(secret: str = Query(...)):
     if not hmac.compare_digest(secret, WORKER_SECRET):
         raise HTTPException(status_code=403, detail="Forbidden")
+    msg_cache.clear()
     await start_clients()
     return {"ok": True, "action": "soft_reset"}
 
@@ -346,9 +433,8 @@ async def get_thumb(
             headers={"Cache-Control": "public, max-age=300"},
         )
 
-    idx, cli = pick_client()
+    idx, cli, msg = await get_cached_message(thumb_msg_id)
     try:
-        msg = await cli.get_messages(STORAGE_CHANNEL_ID, thumb_msg_id)
         if not msg or msg.empty:
             raise HTTPException(status_code=404, detail="Not found")
 
@@ -399,14 +485,7 @@ async def stream_video(
     if not verify_token(token, exp, f"stream:{msg_id}"):
         raise HTTPException(status_code=403, detail="VIP or Ad-Pass expired")
 
-    idx, cli = pick_client()
-    try:
-        msg = await cli.get_messages(STORAGE_CHANNEL_ID, msg_id)
-    except FloodWait as fw:
-        client_cooldowns[idx] = time.time() + fw.value + 2
-        idx, cli = pick_client()
-        msg = await cli.get_messages(STORAGE_CHANNEL_ID, msg_id)
-
+    idx, cli, msg = await get_cached_message(msg_id)
     media = (msg.video or msg.document) if msg else None
     if not media:
         raise HTTPException(status_code=404, detail="Video not found")
@@ -449,27 +528,43 @@ async def stream_video(
     if request.method == "HEAD":
         return Response(status_code=status_code, media_type=mime_type, headers=headers)
 
-    offset_chunks = from_bytes // CHUNK_SIZE
+    start_chunk = from_bytes // CHUNK_SIZE
+    end_chunk = until_bytes // CHUNK_SIZE
     first_part_cut = from_bytes % CHUNK_SIZE
     last_part_cut = (until_bytes % CHUNK_SIZE) + 1
-    part_count = (until_bytes // CHUNK_SIZE) - offset_chunks + 1
+    total_chunks = (file_size + CHUNK_SIZE - 1) // CHUNK_SIZE
 
     async def byte_generator():
         client_loads[idx] = client_loads.get(idx, 0) + 1
-        current_part = 1
+        cur = start_chunk
         try:
-            async for chunk in cli.stream_media(msg, offset=offset_chunks, limit=part_count):
-                if not chunk:
+            # 1. Serve leading chunks instantly from RAM if already cached
+            while cur <= end_chunk:
+                cached_bytes = chunk_cache.get((msg_id, cur))
+                if cached_bytes is None:
                     break
-                if part_count == 1:
-                    yield chunk[first_part_cut:last_part_cut]
-                elif current_part == 1:
-                    yield chunk[first_part_cut:]
-                elif current_part == part_count:
-                    yield chunk[:last_part_cut]
-                else:
-                    yield chunk
-                current_part += 1
+                chunk_cache.move_to_end((msg_id, cur))
+                s_cut = first_part_cut if cur == start_chunk else 0
+                e_cut = last_part_cut if cur == end_chunk else len(cached_bytes)
+                yield cached_bytes[s_cut:e_cut]
+                cur += 1
+
+            # 2. Stream remaining uncached chunks from Telegram & store in RAM
+            if cur <= end_chunk:
+                rem_count = (end_chunk - cur) + 1
+                async for raw_chunk in cli.stream_media(msg, offset=cur, limit=rem_count):
+                    if not raw_chunk or cur > end_chunk:
+                        break
+                    ch_bytes = bytes(raw_chunk)
+                    put_chunk_cache(msg_id, cur, ch_bytes)
+                    s_cut = first_part_cut if cur == start_chunk else 0
+                    e_cut = last_part_cut if cur == end_chunk else len(ch_bytes)
+                    yield ch_bytes[s_cut:e_cut]
+                    cur += 1
+
+            # 3. Read-ahead prefetch next 1 chunk so playback never stalls
+            if end_chunk + 1 < total_chunks:
+                asyncio.create_task(prefetch_chunk(msg_id, end_chunk + 1))
         except FloodWait as fw:
             client_cooldowns[idx] = time.time() + fw.value + 2
         finally:

@@ -2443,4 +2443,3 @@ if (tok) loadState();
 @app.get("/admin", response_class=HTMLResponse)
 async def admin_panel():
     return HTMLResponse(ADMIN_PANEL_HTML)
-```

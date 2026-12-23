@@ -42,7 +42,7 @@ STORAGE_CHANNEL_ID = int(os.getenv("STORAGE_CHANNEL_ID", "0"))
 ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().lstrip("-").isdigit()}
 
 SELF_PUBLIC_URL = os.getenv("SELF_PUBLIC_URL", "").rstrip("/")
-WORKER_SECRET = os.getenv("WORKER_SECRET", "Nahid270")
+WORKER_SECRET = os.getenv("WORKER_SECRET", "change_this_super_secret")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "") or WORKER_SECRET
 WORKER_ID = os.getenv("WORKER_ID", "koyeb-1")
 
@@ -91,7 +91,6 @@ thumb_cache: OrderedDict[str, bytes] = OrderedDict()
 msg_cache: OrderedDict[tuple[int, int], tuple[float, Message]] = OrderedDict()
 chunk_cache: OrderedDict[tuple[int, int], bytes] = OrderedDict()
 
-# High-Concurrency RAM Caches
 feed_cache: OrderedDict[tuple, tuple[float, dict]] = OrderedDict()
 video_doc_cache: OrderedDict[int, tuple[float, dict]] = OrderedDict()
 settings_cache: tuple[float, dict] | None = None
@@ -105,7 +104,6 @@ start_time = time.time()
 sync_lock = asyncio.Lock()
 _backup_task: asyncio.Task | None = None
 
-# Bot Queues & Interactive Draft State
 dm_copy_queue: asyncio.Queue = asyncio.Queue()
 queued_per_uid: dict[int, int] = {}
 dm_trackers: dict[int, dict] = {}
@@ -121,7 +119,7 @@ _views_flush_task: asyncio.Task | None = None
 _hot_attempt_ts: dict[int, float] = {}
 
 
-# ─────────────────────────── SQLite + High-Speed Cache + Backup ───────────────────────────
+# ─────────────────────────── SQLite + Cache + Cloud Backup ───────────────────────────
 
 def _db_conn() -> sqlite3.Connection:
     conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=10.0)
@@ -199,7 +197,7 @@ def db_get_settings() -> dict[str, Any]:
     return out
 
 
-def db_save_settings(patch: dict[str, Any]):
+def db_save_settings(patch: dict[str, Any], backup: bool = True):
     global settings_cache
     conn = _db_conn()
     try:
@@ -214,7 +212,8 @@ def db_save_settings(patch: dict[str, Any]):
         conn.close()
     settings_cache = None
     _invalidate_site_caches()
-    schedule_cloud_backup()
+    if backup:
+        schedule_cloud_backup()
 
 
 def _row_to_video(r: sqlite3.Row) -> dict:
@@ -403,7 +402,7 @@ def schedule_cloud_backup():
 
 
 async def _delayed_cloud_backup():
-    await asyncio.sleep(6.0)
+    await asyncio.sleep(8.0)
     await push_cloud_backup()
 
 
@@ -429,7 +428,8 @@ async def push_cloud_backup():
             except Exception:
                 bio.seek(0)
         sent = await cli.send_document(STORAGE_CHANNEL_ID, document=bio, caption=BACKUP_TAG, disable_notification=True)
-        db_save_settings({"backup_msg_id": sent.id})
+        # IMPORTANT: backup=False prevents infinite loop!
+        db_save_settings({"backup_msg_id": sent.id}, backup=False)
         try:
             await sent.pin(disable_notification=True)
         except Exception:
@@ -453,7 +453,7 @@ async def restore_cloud_backup():
         vids = data.get("videos") or []
         cfg = data.get("settings") or {}
         cfg["backup_msg_id"] = pinned.id
-        db_save_settings(cfg)
+        db_save_settings(cfg, backup=False)
         conn = _db_conn()
         try:
             for v in vids:
@@ -521,11 +521,12 @@ def make_admin_token() -> str:
 
 
 def get_base_url(request: Request) -> str:
-    if SELF_PUBLIC_URL:
-        return SELF_PUBLIC_URL
-    proto = request.headers.get("x-forwarded-proto") or request.url.scheme or "https"
+    # Always match the live request Host over HTTPS so Blogger never gets http:// or stale URLs
     host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
-    return f"{proto}://{host}".rstrip("/")
+    if host:
+        proto = "http" if ("localhost" in host or "127.0.0.1" in host) else "https"
+        return f"{proto}://{host}".rstrip("/")
+    return SELF_PUBLIC_URL
 
 
 def get_ram_mb() -> float:
@@ -1040,11 +1041,14 @@ async def send_draft_preview(cli: Client, chat_id: int, item: dict):
     except Exception:
         pass
     if thumb_bytes:
-        bio = io.BytesIO(thumb_bytes)
-        bio.name = f"prev_{tmid}.jpg"
-        await cli.send_photo(chat_id, photo=bio, caption=cap, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
-    else:
-        await cli.send_message(chat_id, text=cap, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
+        try:
+            bio = io.BytesIO(thumb_bytes)
+            bio.name = f"prev_{tmid}.jpg"
+            await cli.send_photo(chat_id, photo=bio, caption=cap, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
+            return
+        except Exception:
+            pass
+    await cli.send_message(chat_id, text=cap, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
 
 
 async def publish_or_draft_items(items: list[dict], notify_chat_id: int = 0):
@@ -1053,19 +1057,18 @@ async def publish_or_draft_items(items: list[dict], notify_chat_id: int = 0):
     cfg = db_get_settings()
     auto_pub = bool(cfg.get("auto_publish", False))
     cli = clients[0] if clients else None
+    target_admin = notify_chat_id or (next(iter(ADMIN_IDS), 0) if ADMIN_IDS else 0)
 
     for it in items:
-        if auto_pub or not notify_chat_id or not cli:
+        if auto_pub or not target_admin or not cli:
             db_upsert_video(it, status="published")
             asyncio.create_task(notify_channels_post(it))
         else:
             db_upsert_video(it, status="draft")
             try:
-                await send_draft_preview(cli, notify_chat_id, it)
+                await send_draft_preview(cli, target_admin, it)
             except Exception as e:
-                log.warning(f"Draft preview failed, auto-publishing: {e}")
-                db_update_video_fields(int(it["msg_id"]), status="published")
-                asyncio.create_task(notify_channels_post(it))
+                log.warning(f"Draft preview error (kept as draft in /admin): {e}")
 
 
 # ─────────────────────────── DM Queue, Album & Bundle ───────────────────────────
@@ -1231,7 +1234,7 @@ async def dm_upload_worker():
     while True:
         try:
             first_job = await dm_copy_queue.get()
-            await asyncio.sleep(0.3)
+            await asyncio.sleep(0.35)
             jobs = [first_job]
             while not dm_copy_queue.empty() and len(jobs) < 300:
                 jobs.append(dm_copy_queue.get_nowait())
@@ -1308,24 +1311,25 @@ async def dm_upload_worker():
                             pass
 
                 total_cur = trk["total"] if trk else 1
-                await asyncio.sleep(1.1 if total_cur > 4 else 0.45)
+                await asyncio.sleep(1.0 if total_cur > 4 else 0.3)
 
-            await asyncio.sleep(0.35)
-            for uid_k, trk in list(dm_trackers.items()):
-                if queued_per_uid.get(uid_k, 0) == 0 and (trk["done"] + trk["failed"]) >= trk["total"] and (time.time() - trk["last_ts"]) >= 0.8:
-                    dm_trackers.pop(uid_k, None)
-                    metas = trk.get("single_metas") or []
-                    chat_id = trk["last_msg"].chat.id if trk.get("last_msg") else 0
-                    if metas:
-                        await publish_or_draft_items(metas, notify_chat_id=chat_id)
-                    if trk["status_msg"] is not None:
-                        try:
-                            await trk["status_msg"].edit_text(
-                                f"✅ <b>সম্পন্ন হয়েছে:</b> {trk['done']} টি ভিডিও",
-                                parse_mode=enums.ParseMode.HTML,
-                            )
-                        except Exception:
-                            pass
+            if dm_copy_queue.empty():
+                await asyncio.sleep(0.5)
+                for uid_k, trk in list(dm_trackers.items()):
+                    if queued_per_uid.get(uid_k, 0) == 0 and (trk["done"] + trk["failed"]) >= trk["total"]:
+                        dm_trackers.pop(uid_k, None)
+                        metas = trk.get("single_metas") or []
+                        chat_id = trk["last_msg"].chat.id if trk.get("last_msg") else 0
+                        if metas:
+                            await publish_or_draft_items(metas, notify_chat_id=chat_id)
+                        if trk["status_msg"] is not None:
+                            try:
+                                await trk["status_msg"].edit_text(
+                                    f"✅ <b>সম্পন্ন হয়েছে:</b> {trk['done']} টি ভিডিও",
+                                    parse_mode=enums.ParseMode.HTML,
+                                )
+                            except Exception:
+                                pass
         except Exception as e:
             log.error(f"dm_upload_worker error: {e}")
             await asyncio.sleep(1.5)
@@ -1377,11 +1381,8 @@ async def start_clients():
                 parts = (message.text or "").split(maxsplit=1)
                 custom_title = parts[1].strip()[:120] if len(parts) > 1 else ""
                 bundle_sessions[uid] = {
-                    "active": True,
-                    "title": custom_title,
-                    "clips": [],
-                    "chat_id": message.chat.id,
-                    "status_msg": None,
+                    "active": True, "title": custom_title, "clips": [],
+                    "chat_id": message.chat.id, "status_msg": None,
                 }
                 await _update_bundle_status(client, uid)
 
@@ -1460,7 +1461,7 @@ async def start_clients():
                     asyncio.create_task(notify_channels_post(vdoc))
                     cfg = db_get_settings()
                     b_url = str(cfg.get("blogger_url") or "").strip().rstrip("/")
-                    live_link = f"{b_url}?v={mid}" if b_url.startswith("http") else (f"{SELF_PUBLIC_URL}/?v={mid}" if SELF_PUBLIC_URL else "")
+                    live_link = f"{b_url}?v={mid}" if b_url.startswith("http") else ""
                     link_line = f"\n🔗 <a href='{html.escape(live_link)}'>Blogger-এ দেখুন</a>" if live_link else ""
                     done_txt = f"✅ <b>পাবলিশ সম্পন্ন!</b>\n🎬 {html.escape(vdoc['title'])}{link_line}"
                     try:
@@ -1576,7 +1577,7 @@ async def start_clients():
                 finally:
                     conn.close()
                 ff_status = "✅ Active" if FFMPEG_BIN else "❌ Not Installed"
-                admin_url = f"{SELF_PUBLIC_URL}/admin" if SELF_PUBLIC_URL else "আপনার_Koyeb_URL/admin"
+                admin_url = f"{SELF_PUBLIC_URL}/admin" if SELF_PUBLIC_URL else "আপনার_সার্ভার_URL/admin"
                 b_url = cfg.get("blogger_url") or "সেট করা নেই (/admin থেকে সেট করুন)"
                 await message.reply_text(
                     f"✅ <b>Stream Hub <code>{html.escape(WORKER_ID)}</code> Active</b>\n"
@@ -1894,7 +1895,9 @@ async def site_like(msg_id: int, request: Request):
 
 @app.post("/api/site/hot-failed/{msg_id}")
 async def site_hot_failed(msg_id: int):
-    db_update_video_fields(msg_id, hot_url="", hot_host="", hot_expires_at=0)
+    vdoc = db_get_video(msg_id, use_cache=True)
+    if vdoc and vdoc.get("hot_url"):
+        db_update_video_fields(msg_id, hot_url="", hot_host="", hot_expires_at=0)
     return {"ok": True}
 
 
@@ -2440,3 +2443,4 @@ if (tok) loadState();
 @app.get("/admin", response_class=HTMLResponse)
 async def admin_panel():
     return HTMLResponse(ADMIN_PANEL_HTML)
+```

@@ -1,5 +1,6 @@
 import asyncio
 import base64
+import gc
 import hashlib
 import hmac
 import html
@@ -15,7 +16,7 @@ from typing import List, Optional
 import httpx
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response, StreamingResponse
+from fastapi.responses import RedirectResponse, Response, StreamingResponse
 from PIL import Image, ImageFilter
 from pyrogram import Client, enums, filters
 from pyrogram.errors import FloodWait
@@ -36,11 +37,22 @@ SELF_PUBLIC_URL = os.getenv("SELF_PUBLIC_URL", "").rstrip("/")
 WORKER_SECRET = os.getenv("WORKER_SECRET", "change_this_super_secret")
 WORKER_ID = os.getenv("WORKER_ID", "koyeb-1")
 
-CHUNK_SIZE = 1024 * 1024
-MAX_THUMB_CACHE = 180
-MAX_MSG_CACHE = 400
-MAX_CHUNK_CACHE = 45
+# Streaming & Cache Tuning
+CHUNK_SIZE = 1024 * 1024  # 1 MB (Pyrogram native chunk size)
+MAX_STREAM_WINDOW = int(os.getenv("MAX_STREAM_WINDOW", str(5 * 1024 * 1024)))  # 5 MB cap on open-ended Range
+MAX_THUMB_CACHE = int(os.getenv("MAX_THUMB_CACHE", "180"))
+MAX_MSG_CACHE = int(os.getenv("MAX_MSG_CACHE", "400"))
+MAX_CHUNK_CACHE = int(os.getenv("MAX_CHUNK_CACHE", "45"))
 MSG_TTL_SEC = 1800
+SOFT_RAM_LIMIT_MB = int(os.getenv("SOFT_RAM_LIMIT_MB", "360"))
+
+# Auto Popularity Hot-Offload Tuning
+AUTO_HOT_ENABLED = os.getenv("AUTO_HOT_ENABLED", "1") == "1"
+AUTO_HOT_MIN_HITS = int(os.getenv("AUTO_HOT_MIN_HITS", "3"))
+AUTO_HOT_WINDOW_SEC = int(os.getenv("AUTO_HOT_WINDOW_SEC", "900"))  # 15 mins
+AUTO_HOT_MAX_MB = int(os.getenv("AUTO_HOT_MAX_MB", "120"))
+AUTO_HOT_TTL_HOURS = int(os.getenv("AUTO_HOT_TTL_HOURS", "72"))
+HOT_VERIFY_INTERVAL_SEC = 900  # Re-verify external hot link every 15 mins
 
 clients: List[Client] = []
 client_loads: dict[int, int] = {}
@@ -48,21 +60,29 @@ client_cooldowns: dict[int, float] = {}
 thumb_cache: OrderedDict[str, bytes] = OrderedDict()
 msg_cache: OrderedDict[tuple[int, int], tuple[float, Message]] = OrderedDict()
 chunk_cache: OrderedDict[tuple[int, int], bytes] = OrderedDict()
-inflight_chunks: set[tuple[int, int]] = set()
+
+# Singleflight & Hot-Offload State
+inflight_events: dict[tuple[int, int], asyncio.Event] = {}
 inflight_hot: set[int] = set()
+local_hot_cache: OrderedDict[int, dict] = OrderedDict()
+video_hit_tracker: dict[int, list[float]] = {}
 hot_sem = asyncio.Semaphore(1)
 start_time = time.time()
 sync_lock = asyncio.Lock()
+stream_stats = {"cache_hits": 0, "cache_misses": 0, "hot_redirects": 0, "bytes_streamed": 0}
 
 # Flood-Safe Queue, Album Buffer & /bundle Sessions
 dm_copy_queue: asyncio.Queue = asyncio.Queue()
+queued_per_uid: dict[int, int] = {}
 dm_trackers: dict[int, dict] = {}
 album_buffers: dict[tuple, dict] = {}
 bundle_sessions: dict[int, dict] = {}
 recently_copied_ids: dict[int, float] = {}
+copy_in_progress = 0
 _dm_worker_task: asyncio.Task | None = None
 _watchdog_task: asyncio.Task | None = None
 _keepalive_task: asyncio.Task | None = None
+_hot_maint_task: asyncio.Task | None = None
 
 
 def verify_token(token: str, exp: int, scope: str) -> bool:
@@ -73,17 +93,48 @@ def verify_token(token: str, exp: int, scope: str) -> bool:
 
 
 def get_ram_mb() -> float:
+    try:
+        with open("/proc/self/status", "r") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    kb = int(line.split()[1])
+                    return round(kb / 1024, 1)
+    except Exception:
+        pass
     return round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024, 1)
 
 
-def pick_client() -> tuple[int, Client]:
+def enforce_ram_guard():
+    ram = get_ram_mb()
+    if ram > SOFT_RAM_LIMIT_MB:
+        trimmed = 0
+        while len(chunk_cache) > 12:
+            chunk_cache.popitem(last=False)
+            trimmed += 1
+        while len(thumb_cache) > 60:
+            thumb_cache.popitem(last=False)
+            trimmed += 1
+        while len(msg_cache) > 150:
+            msg_cache.popitem(last=False)
+        if trimmed > 0:
+            gc.collect()
+            log.info(f"RAM guard triggered ({ram}MB > {SOFT_RAM_LIMIT_MB}MB): trimmed {trimmed} cache items")
+
+
+def pick_client(exclude: set[int] | None = None) -> tuple[int, Client]:
     if not clients:
         raise HTTPException(status_code=503, detail="No active stream bots")
     now = time.time()
+    excl = exclude or set()
     available = [
         (i, c) for i, c in enumerate(clients)
-        if getattr(c, "is_connected", False) and client_cooldowns.get(i, 0) <= now
+        if i not in excl and getattr(c, "is_connected", False) and client_cooldowns.get(i, 0) <= now
     ]
+    if not available:
+        available = [
+            (i, c) for i, c in enumerate(clients)
+            if i not in excl and getattr(c, "is_connected", False)
+        ]
     if not available:
         available = [(i, c) for i, c in enumerate(clients) if getattr(c, "is_connected", False)]
     if not available:
@@ -102,13 +153,24 @@ async def get_cached_message(msg_id: int, force_refresh: bool = False) -> tuple[
             msg_cache.move_to_end(cache_key)
             return idx, cli, cached[1]
 
-    try:
-        msg = await cli.get_messages(STORAGE_CHANNEL_ID, msg_id)
-    except FloodWait as fw:
-        client_cooldowns[idx] = time.time() + fw.value + 2
-        idx, cli = pick_client()
-        cache_key = (idx, msg_id)
-        msg = await cli.get_messages(STORAGE_CHANNEL_ID, msg_id)
+    tried: set[int] = set()
+    msg = None
+    last_err = None
+    for _ in range(max(1, len(clients))):
+        try:
+            msg = await cli.get_messages(STORAGE_CHANNEL_ID, msg_id)
+            break
+        except FloodWait as fw:
+            client_cooldowns[idx] = time.time() + fw.value + 2
+            tried.add(idx)
+            last_err = fw
+            if len(tried) >= len(clients):
+                raise HTTPException(status_code=429, detail="Telegram rate limit, retry shortly")
+            idx, cli = pick_client(exclude=tried)
+            cache_key = (idx, msg_id)
+
+    if msg is None and last_err:
+        raise HTTPException(status_code=429, detail="Telegram rate limit")
 
     if msg and not msg.empty:
         msg_cache[cache_key] = (now, msg)
@@ -129,9 +191,14 @@ def put_chunk_cache(msg_id: int, chunk_idx: int, data: bytes):
 
 async def prefetch_chunk(msg_id: int, chunk_idx: int):
     key = (msg_id, chunk_idx)
-    if chunk_idx < 0 or key in chunk_cache or key in inflight_chunks:
+    if chunk_idx < 0 or key in chunk_cache or key in inflight_events:
         return
-    inflight_chunks.add(key)
+    if get_ram_mb() > SOFT_RAM_LIMIT_MB:
+        enforce_ram_guard()
+        return
+
+    ev = asyncio.Event()
+    inflight_events[key] = ev
     idx = -1
     try:
         idx, cli, msg = await get_cached_message(msg_id)
@@ -156,58 +223,89 @@ async def prefetch_chunk(msg_id: int, chunk_idx: int):
     finally:
         if idx >= 0:
             client_loads[idx] = max(0, client_loads.get(idx, 1) - 1)
-        inflight_chunks.discard(key)
+        if inflight_events.get(key) is ev:
+            inflight_events.pop(key, None)
+        ev.set()
 
 
-async def _upload_litterbox(hc: httpx.AsyncClient, path: str, ttl_hours: int) -> tuple[str, int] | None:
+def _sync_upload_hot_hosts(path: str, fsize: int, ttl_hours: int) -> tuple[str, int, str]:
     t_str = "72h" if ttl_hours >= 48 else ("24h" if ttl_hours >= 18 else "12h")
     hrs = 72 if t_str == "72h" else (24 if t_str == "24h" else 12)
+    with httpx.Client(timeout=120, follow_redirects=True) as hc:
+        # 1. Litterbox (up to 1 GB)
+        try:
+            with open(path, "rb") as f:
+                r = hc.post(
+                    "https://litterbox.catbox.moe/resources/internals/api.php",
+                    data={"reqtype": "fileupload", "time": t_str},
+                    files={"fileToUpload": ("video.mp4", f, "video/mp4")},
+                )
+            txt = r.text.strip()
+            if r.status_code == 200 and txt.startswith("http"):
+                return txt, hrs * 3600, "Litterbox"
+        except Exception as e:
+            log.warning(f"Litterbox upload failed: {e}")
+
+        # 2. Uguu (<= 125 MB, 3h)
+        if fsize <= 125 * 1024 * 1024:
+            try:
+                with open(path, "rb") as f:
+                    r = hc.post(
+                        "https://uguu.se/upload",
+                        files={"files[]": ("video.mp4", f, "video/mp4")},
+                    )
+                if r.status_code == 200:
+                    data = r.json()
+                    files = data.get("files") or []
+                    if data.get("success") and files and str(files[0].get("url", "")).startswith("http"):
+                        return files[0]["url"], 3 * 3600, "Uguu"
+            except Exception as e:
+                log.warning(f"Uguu upload failed: {e}")
+
+        # 3. Tmpfiles (<= 98 MB, 1h)
+        if fsize <= 98 * 1024 * 1024:
+            try:
+                with open(path, "rb") as f:
+                    r = hc.post(
+                        "https://tmpfiles.org/api/v1/upload",
+                        files={"file": ("video.mp4", f, "video/mp4")},
+                    )
+                if r.status_code == 200:
+                    u = ((r.json().get("data") or {}).get("url") or "").strip()
+                    if u.startswith("http"):
+                        return u.replace("tmpfiles.org/", "tmpfiles.org/dl/", 1), 3600, "Tmpfiles"
+            except Exception as e:
+                log.warning(f"Tmpfiles upload failed: {e}")
+
+    return "", 0, ""
+
+
+def _store_local_hot(msg_id: int, hot_url: str, host_name: str, expires_at: int, ttl_hours: int, max_mb: int):
+    local_hot_cache[msg_id] = {
+        "url": hot_url,
+        "host": host_name,
+        "expires_at": expires_at,
+        "verified_at": time.time(),
+        "ttl_hours": ttl_hours,
+        "max_mb": max_mb,
+    }
+    local_hot_cache.move_to_end(msg_id)
+    while len(local_hot_cache) > 500:
+        local_hot_cache.popitem(last=False)
+
+
+async def _verify_hot_url(url: str) -> bool:
     try:
-        with open(path, "rb") as f:
-            r = await hc.post(
-                "https://litterbox.catbox.moe/resources/internals/api.php",
-                data={"reqtype": "fileupload", "time": t_str},
-                files={"fileToUpload": ("video.mp4", f, "video/mp4")},
-            )
-        txt = r.text.strip()
-        if r.status_code == 200 and txt.startswith("http"):
-            return txt, hrs * 3600
-    except Exception as e:
-        log.warning(f"Litterbox upload failed: {e}")
-    return None
-
-
-async def _upload_uguu(hc: httpx.AsyncClient, path: str) -> tuple[str, int] | None:
-    try:
-        with open(path, "rb") as f:
-            r = await hc.post(
-                "https://uguu.se/upload",
-                files={"files[]": ("video.mp4", f, "video/mp4")},
-            )
-        if r.status_code == 200:
-            data = r.json()
-            files = data.get("files") or []
-            if data.get("success") and files and str(files[0].get("url", "")).startswith("http"):
-                return files[0]["url"], 3 * 3600
-    except Exception as e:
-        log.warning(f"Uguu upload failed: {e}")
-    return None
-
-
-async def _upload_tmpfiles(hc: httpx.AsyncClient, path: str) -> tuple[str, int] | None:
-    try:
-        with open(path, "rb") as f:
-            r = await hc.post(
-                "https://tmpfiles.org/api/v1/upload",
-                files={"file": ("video.mp4", f, "video/mp4")},
-            )
-        if r.status_code == 200:
-            u = ((r.json().get("data") or {}).get("url") or "").strip()
-            if u.startswith("http"):
-                return u.replace("tmpfiles.org/", "tmpfiles.org/dl/", 1), 3600
-    except Exception as e:
-        log.warning(f"Tmpfiles upload failed: {e}")
-    return None
+        async with httpx.AsyncClient(timeout=4, follow_redirects=True) as hc:
+            r = await hc.head(url)
+            if r.status_code in (200, 206):
+                return True
+            if r.status_code == 405:
+                r2 = await hc.get(url, headers={"Range": "bytes=0-0"})
+                return r2.status_code in (200, 206)
+    except Exception:
+        pass
+    return False
 
 
 async def _hot_upload_task(msg_id: int, ttl_hours: int, max_mb: int):
@@ -218,11 +316,20 @@ async def _hot_upload_task(msg_id: int, ttl_hours: int, max_mb: int):
     idx = -1
     try:
         async with hot_sem:
+            enforce_ram_guard()
             idx, cli, msg = await get_cached_message(msg_id)
             media = (msg.video or msg.document) if msg else None
             if not media:
                 return
-            if int(media.file_size or 0) > max_mb * 1024 * 1024:
+            fsize_expected = int(media.file_size or 0)
+            if fsize_expected <= 0 or fsize_expected > max_mb * 1024 * 1024:
+                return
+
+            # RAM safety check so /tmp tmpfs download doesn't OOM a 512MB container
+            cur_ram = get_ram_mb()
+            fsize_mb = fsize_expected / (1024 * 1024)
+            if cur_ram + fsize_mb > SOFT_RAM_LIMIT_MB + 100:
+                log.warning(f"Skipping hot-upload msg={msg_id} ({fsize_mb:.1f}MB) due to RAM={cur_ram}MB")
                 return
 
             client_loads[idx] = client_loads.get(idx, 0) + 1
@@ -234,35 +341,22 @@ async def _hot_upload_task(msg_id: int, ttl_hours: int, max_mb: int):
                 return
             fsize = os.path.getsize(tmp_path)
 
-            hot_url, exp_sec, host_name = "", 0, ""
-            async with httpx.AsyncClient(timeout=120, follow_redirects=True) as hc:
-                res = await _upload_litterbox(hc, tmp_path, ttl_hours)
-                if res:
-                    hot_url, exp_sec = res
-                    host_name = "Litterbox"
-                if not hot_url and fsize <= 125 * 1024 * 1024:
-                    res = await _upload_uguu(hc, tmp_path)
-                    if res:
-                        hot_url, exp_sec = res
-                        host_name = "Uguu"
-                if not hot_url and fsize <= 98 * 1024 * 1024:
-                    res = await _upload_tmpfiles(hc, tmp_path)
-                    if res:
-                        hot_url, exp_sec = res
-                        host_name = "Tmpfiles"
-
-            if hot_url and MAIN_BASE_URL:
-                async with httpx.AsyncClient(timeout=15) as hc:
-                    await hc.post(
-                        f"{MAIN_BASE_URL}/api/p/vip_stream_hub/hot-callback",
-                        json={
-                            "msg_id": msg_id,
-                            "hot_url": hot_url,
-                            "hot_host": host_name,
-                            "hot_expires_at": int(time.time()) + exp_sec - 120,
-                        },
-                        headers={"X-Worker-Secret": WORKER_SECRET},
-                    )
+            hot_url, exp_sec, host_name = await asyncio.to_thread(_sync_upload_hot_hosts, tmp_path, fsize, ttl_hours)
+            if hot_url:
+                expires_at = int(time.time()) + exp_sec - 120
+                _store_local_hot(msg_id, hot_url, host_name, expires_at, ttl_hours, max_mb)
+                if MAIN_BASE_URL:
+                    async with httpx.AsyncClient(timeout=15) as hc:
+                        await hc.post(
+                            f"{MAIN_BASE_URL}/api/p/vip_stream_hub/hot-callback",
+                            json={
+                                "msg_id": msg_id,
+                                "hot_url": hot_url,
+                                "hot_host": host_name,
+                                "hot_expires_at": expires_at,
+                            },
+                            headers={"X-Worker-Secret": WORKER_SECRET},
+                        )
                 log.info(f"Hot-cached msg {msg_id} on {host_name} ({exp_sec // 3600}h)")
     except Exception as e:
         log.warning(f"Hot-upload error for {msg_id}: {e}")
@@ -275,6 +369,30 @@ async def _hot_upload_task(msg_id: int, ttl_hours: int, max_mb: int):
             except Exception:
                 pass
         inflight_hot.discard(msg_id)
+
+
+def _record_hit_and_maybe_offload(msg_id: int, file_size: int):
+    if not AUTO_HOT_ENABLED:
+        return
+    if msg_id in local_hot_cache or msg_id in inflight_hot:
+        return
+    if file_size <= 0 or file_size > AUTO_HOT_MAX_MB * 1024 * 1024:
+        return
+
+    now = time.time()
+    cutoff = now - AUTO_HOT_WINDOW_SEC
+    hits = [t for t in video_hit_tracker.get(msg_id, []) if t >= cutoff]
+    hits.append(now)
+    video_hit_tracker[msg_id] = hits
+
+    if len(video_hit_tracker) > 800:
+        for k in list(video_hit_tracker.keys()):
+            if not video_hit_tracker[k] or video_hit_tracker[k][-1] < cutoff:
+                video_hit_tracker.pop(k, None)
+
+    if len(hits) >= AUTO_HOT_MIN_HITS:
+        log.info(f"Auto hot-offload triggered for popular msg={msg_id} ({len(hits)} hits)")
+        asyncio.create_task(_hot_upload_task(msg_id, AUTO_HOT_TTL_HOURS, AUTO_HOT_MAX_MB))
 
 
 def parse_video_meta(msg: Message) -> Optional[dict]:
@@ -367,8 +485,10 @@ def _mark_copied_id(mid: int):
 
 
 async def _safe_copy_to_storage(src_msg: Message, tracker: dict | None = None) -> Message:
+    global copy_in_progress
     last_err = None
     for attempt in range(6):
+        copy_in_progress += 1
         try:
             copied = await src_msg.copy(STORAGE_CHANNEL_ID)
             _mark_copied_id(copied.id)
@@ -391,6 +511,8 @@ async def _safe_copy_to_storage(src_msg: Message, tracker: dict | None = None) -
             if attempt >= 4:
                 raise
             await asyncio.sleep(2.0)
+        finally:
+            copy_in_progress = max(0, copy_in_progress - 1)
     if last_err:
         raise last_err
 
@@ -510,6 +632,8 @@ async def dm_upload_worker():
                     log.error(f"DM copy job error msg={src_msg.id}: {ex}")
                     if trk:
                         trk["failed"] += 1
+                finally:
+                    queued_per_uid[uid] = max(0, queued_per_uid.get(uid, 1) - 1)
 
                 if trk and trk["status_msg"] is not None and not is_bundle:
                     processed = trk["done"] + trk["failed"]
@@ -524,45 +648,42 @@ async def dm_upload_worker():
                         except Exception:
                             pass
 
-                # FloodWait এড়াতে নিরাপদ বিরতি
                 total_cur = trk["total"] if trk else 1
                 await asyncio.sleep(1.1 if total_cur > 4 else 0.45)
                 if trk and (trk["done"] + trk["failed"]) % 15 == 0 and not dm_copy_queue.empty():
                     await asyncio.sleep(2.5)
 
-            # ব্যাচ শেষ হলে ফাইনাল সামারি ও sync
-            if dm_copy_queue.empty():
-                await asyncio.sleep(0.4)
-                for uid_k, trk in list(dm_trackers.items()):
-                    if (trk["done"] + trk["failed"]) >= trk["total"] and (time.time() - trk["last_ts"]) >= 0.8:
-                        dm_trackers.pop(uid_k, None)
-                        metas = trk.get("single_metas") or []
-                        if metas:
-                            await push_to_main(metas)
-                        if not trk.get("has_bundle_only"):
-                            alb_n = trk.get("album_count", 0)
-                            fail_n = trk["failed"]
-                            if trk["done"] == 1 and len(metas) == 1:
-                                m0 = metas[0]
-                                msg_txt = (
-                                    f"✅ <b>Online Stream-এ যুক্ত হয়েছে!</b>\n"
-                                    f"🎬 <b>Title:</b> {html.escape(m0['title'])}\n"
-                                    f"🆔 <b>Msg ID:</b> <code>{m0['msg_id']}</code>"
-                                )
-                            else:
-                                alb_note = f"\n🎞️ অ্যালবাম ক্লিপ (১ পোস্টে বান্ডেল): <b>{alb_n} টি</b>" if alb_n else ""
-                                fail_note = f"\n⚠️ ব্যর্থ: <b>{fail_n} টি</b>" if fail_n else ""
-                                msg_txt = (
-                                    f"✅ <b>বাল্ক আপলোড সম্পন্ন!</b>\n"
-                                    f"📦 মোট সেভ হয়েছে: <b>{trk['done']} টি</b> ভিডিও{alb_note}{fail_note}"
-                                )
-                            try:
-                                if trk["status_msg"] is not None:
-                                    await trk["status_msg"].edit_text(msg_txt, parse_mode=enums.ParseMode.HTML)
-                                elif trk.get("last_msg"):
-                                    await trk["last_msg"].reply_text(msg_txt, parse_mode=enums.ParseMode.HTML)
-                            except Exception:
-                                pass
+            # প্রতি ইউজারের ব্যাচ শেষ হলে ফাইনাল সামারি ও sync
+            await asyncio.sleep(0.35)
+            for uid_k, trk in list(dm_trackers.items()):
+                if queued_per_uid.get(uid_k, 0) == 0 and (trk["done"] + trk["failed"]) >= trk["total"] and (time.time() - trk["last_ts"]) >= 0.8:
+                    dm_trackers.pop(uid_k, None)
+                    metas = trk.get("single_metas") or []
+                    if metas:
+                        await push_to_main(metas)
+                    alb_n = trk.get("album_count", 0)
+                    fail_n = trk["failed"]
+                    if trk["done"] == 1 and len(metas) == 1:
+                        m0 = metas[0]
+                        msg_txt = (
+                            f"✅ <b>Online Stream-এ যুক্ত হয়েছে!</b>\n"
+                            f"🎬 <b>Title:</b> {html.escape(m0['title'])}\n"
+                            f"🆔 <b>Msg ID:</b> <code>{m0['msg_id']}</code>"
+                        )
+                    else:
+                        alb_note = f"\n🎞️ অ্যালবাম ক্লিপ (১ পোস্টে বান্ডেল): <b>{alb_n} টি</b>" if alb_n else ""
+                        fail_note = f"\n⚠️ ব্যর্থ: <b>{fail_n} টি</b>" if fail_n else ""
+                        msg_txt = (
+                            f"✅ <b>বাল্ক আপলোড সম্পন্ন!</b>\n"
+                            f"📦 মোট সেভ হয়েছে: <b>{trk['done']} টি</b> ভিডিও{alb_note}{fail_note}"
+                        )
+                    try:
+                        if trk["status_msg"] is not None:
+                            await trk["status_msg"].edit_text(msg_txt, parse_mode=enums.ParseMode.HTML)
+                        elif trk.get("last_msg"):
+                            await trk["last_msg"].reply_text(msg_txt, parse_mode=enums.ParseMode.HTML)
+                    except Exception:
+                        pass
         except Exception as e:
             log.error(f"dm_upload_worker error: {e}")
             await asyncio.sleep(1.5)
@@ -586,6 +707,8 @@ async def start_clients():
         if i == 0:
             @cli.on_message(filters.chat(STORAGE_CHANNEL_ID) & (filters.video | filters.document))
             async def on_channel_video(_client: Client, message: Message):
+                if copy_in_progress > 0:
+                    await asyncio.sleep(0.35)
                 if message.id in recently_copied_ids:
                     return
                 meta = parse_video_meta(message)
@@ -695,6 +818,7 @@ async def start_clients():
                     trk["last_ts"] = time.time()
                     trk["last_msg"] = message
 
+                queued_per_uid[uid] = queued_per_uid.get(uid, 0) + 1
                 dm_copy_queue.put_nowait({
                     "uid": uid,
                     "src_msg": message,
@@ -715,10 +839,13 @@ async def start_clients():
                 if ADMIN_IDS and uid not in ADMIN_IDS:
                     await message.reply_text("🎬 এই বটটি শুধুমাত্র ভিডিও স্ট্রিমিংয়ের জন্য ব্যবহৃত হয়।")
                     return
+                tot_req = stream_stats["cache_hits"] + stream_stats["cache_misses"]
+                hit_pct = round((stream_stats["cache_hits"] / tot_req) * 100, 1) if tot_req else 0.0
                 await message.reply_text(
-                    f"✅ <b>Stream Worker <code>{html.escape(WORKER_ID)}</code> Active</b>\n"
-                    f"🤖 Bot Pool: <b>{len(clients)}</b> টি\n"
-                    f"💾 RAM: <b>{get_ram_mb()} MB</b> | Chunks Cached: <b>{len(chunk_cache)}</b>\n"
+                    f"✅ <b>Smart Stream Worker <code>{html.escape(WORKER_ID)}</code> Active</b>\n"
+                    f"🤖 Bot Pool: <b>{len(clients)}</b> টি | Active: <b>{sum(client_loads.values())}</b>\n"
+                    f"💾 RAM: <b>{get_ram_mb()} MB</b> | Chunks Cached: <b>{len(chunk_cache)}</b> ({hit_pct}% hit)\n"
+                    f"🚀 Hot-Offloaded: <b>{len(local_hot_cache)}</b> টি ({stream_stats['hot_redirects']} redirects)\n"
                     f"⏱️ Uptime: <b>{int(time.time() - start_time)}s</b>\n\n"
                     f"📦 একসাথে ছোট ক্লিপ ১ পোস্ট করতে লিখুন: <code>/bundle</code>",
                     parse_mode=enums.ParseMode.HTML,
@@ -746,12 +873,36 @@ async def watchdog_loop():
     while True:
         await asyncio.sleep(20)
         try:
+            enforce_ram_guard()
             dead = [i for i, c in enumerate(clients) if not getattr(c, "is_connected", False)]
             if dead or not clients:
                 log.warning(f"Watchdog reconnecting bot pool {dead}...")
                 await start_clients()
         except Exception as e:
             log.error(f"Watchdog error: {e}")
+
+
+async def hot_maintenance_loop():
+    await asyncio.sleep(60)
+    while True:
+        try:
+            now = time.time()
+            for mid, info in list(local_hot_cache.items()):
+                exp = info.get("expires_at", 0)
+                if exp <= now:
+                    local_hot_cache.pop(mid, None)
+                    continue
+                # Auto-renew popular hot videos 90 mins before expiry
+                if AUTO_HOT_ENABLED and (exp - now) < 5400 and len(video_hit_tracker.get(mid, [])) >= AUTO_HOT_MIN_HITS:
+                    if mid not in inflight_hot and not hot_sem.locked():
+                        asyncio.create_task(_hot_upload_task(
+                            mid,
+                            int(info.get("ttl_hours", AUTO_HOT_TTL_HOURS)),
+                            int(info.get("max_mb", AUTO_HOT_MAX_MB)),
+                        ))
+        except Exception as e:
+            log.warning(f"Hot maintenance error: {e}")
+        await asyncio.sleep(600)
 
 
 async def mutual_keep_alive_loop():
@@ -773,7 +924,7 @@ async def mutual_keep_alive_loop():
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    global _dm_worker_task, _watchdog_task, _keepalive_task
+    global _dm_worker_task, _watchdog_task, _keepalive_task, _hot_maint_task
     if not API_ID or not API_HASH or not BOT_TOKENS or not STORAGE_CHANNEL_ID:
         log.error("Missing required ENV: API_ID, API_HASH, BOT_TOKENS, STORAGE_CHANNEL_ID")
     else:
@@ -784,26 +935,30 @@ async def lifespan(_app: FastAPI):
         _watchdog_task = asyncio.create_task(watchdog_loop())
     if _keepalive_task is None or _keepalive_task.done():
         _keepalive_task = asyncio.create_task(mutual_keep_alive_loop())
+    if _hot_maint_task is None or _hot_maint_task.done():
+        _hot_maint_task = asyncio.create_task(hot_maintenance_loop())
     yield
-    for t in (_dm_worker_task, _watchdog_task, _keepalive_task):
+    for t in (_dm_worker_task, _watchdog_task, _keepalive_task, _hot_maint_task):
         if t and not t.done():
             t.cancel()
     await stop_clients()
 
 
-app = FastAPI(title="Koyeb Turbo Stream Worker", lifespan=lifespan)
+app = FastAPI(title="Koyeb Smart Turbo Stream Worker", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
     allow_methods=["GET", "HEAD", "POST", "OPTIONS"],
     allow_headers=["*"],
-    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length"],
+    expose_headers=["Content-Range", "Accept-Ranges", "Content-Length", "ETag"],
 )
 
 
 @app.get("/health")
 async def health():
     connected = sum(1 for c in clients if getattr(c, "is_connected", False))
+    tot_req = stream_stats["cache_hits"] + stream_stats["cache_misses"]
+    hit_rate = round((stream_stats["cache_hits"] / tot_req) * 100, 1) if tot_req else 0.0
     return {
         "status": "ok" if connected > 0 else "unhealthy",
         "worker_id": WORKER_ID,
@@ -811,6 +966,9 @@ async def health():
         "bots_connected": connected,
         "active_streams": sum(client_loads.values()),
         "cached_chunks": len(chunk_cache),
+        "hot_cached_count": len(local_hot_cache),
+        "hot_redirects": stream_stats["hot_redirects"],
+        "cache_hit_rate": hit_rate,
         "ram_mb": get_ram_mb(),
         "uptime_sec": int(time.time() - start_time),
     }
@@ -920,6 +1078,7 @@ async def sys_backfill(secret: str = Query(...), start_id: int = Query(1), end_i
 
 @app.get("/thumb/{thumb_msg_id}")
 async def get_thumb(
+    request: Request,
     thumb_msg_id: int,
     token: str = Query(...),
     exp: int = Query(...),
@@ -928,13 +1087,26 @@ async def get_thumb(
     if not verify_token(token, exp, f"thumb:{thumb_msg_id}:{blur}"):
         raise HTTPException(status_code=403, detail="Invalid/Expired token")
 
+    etag = f'"{thumb_msg_id}-{blur}"'
+    if request.headers.get("if-none-match") == etag:
+        return Response(
+            status_code=304,
+            headers={
+                "Cache-Control": "public, max-age=86400, stale-while-revalidate=3600",
+                "ETag": etag,
+            },
+        )
+
     cache_key = f"{thumb_msg_id}:{blur}"
     if cache_key in thumb_cache:
         thumb_cache.move_to_end(cache_key)
         return Response(
             content=thumb_cache[cache_key],
             media_type="image/jpeg",
-            headers={"Cache-Control": "public, max-age=300"},
+            headers={
+                "Cache-Control": "public, max-age=86400, stale-while-revalidate=3600",
+                "ETag": etag,
+            },
         )
 
     idx, cli, msg = await get_cached_message(thumb_msg_id)
@@ -962,7 +1134,14 @@ async def get_thumb(
         thumb_cache[cache_key] = final_bytes
         if len(thumb_cache) > MAX_THUMB_CACHE:
             thumb_cache.popitem(last=False)
-        return Response(content=final_bytes, media_type="image/jpeg", headers={"Cache-Control": "public, max-age=300"})
+        return Response(
+            content=final_bytes,
+            media_type="image/jpeg",
+            headers={
+                "Cache-Control": "public, max-age=86400, stale-while-revalidate=3600",
+                "ETag": etag,
+            },
+        )
     except FloodWait as fw:
         client_cooldowns[idx] = time.time() + fw.value + 2
         raise HTTPException(status_code=429, detail="Retry")
@@ -982,6 +1161,29 @@ async def stream_video(
     if not verify_token(token, exp, f"stream:{msg_id}"):
         raise HTTPException(status_code=403, detail="VIP or Ad-Pass expired")
 
+    # 1. Zero-bandwidth redirect if cached on external hot host
+    now = time.time()
+    hot_entry = local_hot_cache.get(msg_id)
+    if hot_entry:
+        if hot_entry["expires_at"] <= now:
+            local_hot_cache.pop(msg_id, None)
+        else:
+            if (now - hot_entry.get("verified_at", 0)) > HOT_VERIFY_INTERVAL_SEC:
+                ok = await _verify_hot_url(hot_entry["url"])
+                if not ok:
+                    local_hot_cache.pop(msg_id, None)
+                    hot_entry = None
+                else:
+                    hot_entry["verified_at"] = now
+            if hot_entry:
+                local_hot_cache.move_to_end(msg_id)
+                stream_stats["hot_redirects"] += 1
+                return RedirectResponse(
+                    url=hot_entry["url"],
+                    status_code=302,
+                    headers={"Cache-Control": "no-store"},
+                )
+
     idx, cli, msg = await get_cached_message(msg_id)
     media = (msg.video or msg.document) if msg else None
     if not media:
@@ -991,6 +1193,7 @@ async def stream_video(
     mime_type = getattr(media, "mime_type", None) or "video/mp4"
 
     range_header = request.headers.get("range")
+    open_ended_range = False
     if range_header and range_header.startswith("bytes="):
         try:
             part = range_header.replace("bytes=", "").split(",")[0].strip()
@@ -1000,7 +1203,11 @@ async def stream_video(
                 until_bytes = file_size - 1
             else:
                 from_bytes = int(start_s) if start_s else 0
-                until_bytes = int(end_s) if end_s else file_size - 1
+                if end_s:
+                    until_bytes = int(end_s)
+                else:
+                    open_ended_range = True
+                    until_bytes = file_size - 1
         except ValueError:
             return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
     else:
@@ -1010,7 +1217,16 @@ async def stream_video(
     if from_bytes < 0 or from_bytes >= file_size or until_bytes < from_bytes:
         return Response(status_code=416, headers={"Content-Range": f"bytes */{file_size}"})
 
-    until_bytes = min(until_bytes, file_size - 1)
+    # 2. Cap open-ended Range GET responses to MAX_STREAM_WINDOW to avoid wasted origin bandwidth
+    if open_ended_range and request.method != "HEAD":
+        until_bytes = min(file_size - 1, from_bytes + MAX_STREAM_WINDOW - 1)
+    else:
+        until_bytes = min(until_bytes, file_size - 1)
+
+    # 3. Track playback starts for auto popularity-based hot-offload
+    if request.method == "GET" and from_bytes == 0:
+        _record_hit_and_maybe_offload(msg_id, file_size)
+
     content_length = until_bytes - from_bytes + 1
     headers = {
         "Content-Range": f"bytes {from_bytes}-{until_bytes}/{file_size}",
@@ -1028,60 +1244,132 @@ async def stream_video(
     first_part_cut = from_bytes % CHUNK_SIZE
     last_part_cut = (until_bytes % CHUNK_SIZE) + 1
     total_chunks = (file_size + CHUNK_SIZE - 1) // CHUNK_SIZE
+    is_sequential = start_chunk > 0
 
     async def byte_generator():
         client_loads[idx] = client_loads.get(idx, 0) + 1
         cur = start_chunk
-        active_cli = cli
         active_msg = msg
+        my_events: dict[tuple[int, int], asyncio.Event] = {}
+
+        def _release_event(k: tuple[int, int]):
+            ev = my_events.pop(k, None)
+            if ev is not None:
+                if inflight_events.get(k) is ev:
+                    inflight_events.pop(k, None)
+                ev.set()
+
+        def _release_all():
+            for k in list(my_events.keys()):
+                _release_event(k)
+
         try:
             while cur <= end_chunk:
-                cached_bytes = chunk_cache.get((msg_id, cur))
-                if cached_bytes is None:
-                    break
-                chunk_cache.move_to_end((msg_id, cur))
-                s_cut = first_part_cut if cur == start_chunk else 0
-                e_cut = last_part_cut if cur == end_chunk else len(cached_bytes)
-                yield cached_bytes[s_cut:e_cut]
-                cur += 1
+                key = (msg_id, cur)
+                cached_bytes = chunk_cache.get(key)
+                if cached_bytes is not None:
+                    chunk_cache.move_to_end(key)
+                    stream_stats["cache_hits"] += 1
+                    s_cut = first_part_cut if cur == start_chunk else 0
+                    e_cut = last_part_cut if cur == end_chunk else len(cached_bytes)
+                    out_slice = cached_bytes[s_cut:e_cut]
+                    stream_stats["bytes_streamed"] += len(out_slice)
+                    yield out_slice
+                    cur += 1
+                    continue
 
-            if cur <= end_chunk:
-                rem_count = (end_chunk - cur) + 1
+                # Singleflight: wait if another request is already fetching this exact chunk
+                existing_ev = inflight_events.get(key)
+                if existing_ev is not None:
+                    try:
+                        await asyncio.wait_for(existing_ev.wait(), timeout=20.0)
+                    except asyncio.TimeoutError:
+                        pass
+                    cached_bytes = chunk_cache.get(key)
+                    if cached_bytes is not None:
+                        chunk_cache.move_to_end(key)
+                        stream_stats["cache_hits"] += 1
+                        s_cut = first_part_cut if cur == start_chunk else 0
+                        e_cut = last_part_cut if cur == end_chunk else len(cached_bytes)
+                        out_slice = cached_bytes[s_cut:e_cut]
+                        stream_stats["bytes_streamed"] += len(out_slice)
+                        yield out_slice
+                        cur += 1
+                        continue
+
+                # Claim contiguous uncached run in a single Telegram RPC
+                run_end = cur
+                while run_end < end_chunk:
+                    nxt = (msg_id, run_end + 1)
+                    if nxt in chunk_cache or nxt in inflight_events:
+                        break
+                    run_end += 1
+
+                for c in range(cur, run_end + 1):
+                    ck = (msg_id, c)
+                    if ck not in inflight_events:
+                        ev = asyncio.Event()
+                        inflight_events[ck] = ev
+                        my_events[ck] = ev
+
+                stream_stats["cache_misses"] += 1
+                rem_count = (run_end - cur) + 1
                 try:
-                    async for raw_chunk in active_cli.stream_media(active_msg, offset=cur, limit=rem_count):
-                        if not raw_chunk or cur > end_chunk:
+                    async for raw_chunk in cli.stream_media(active_msg, offset=cur, limit=rem_count):
+                        if not raw_chunk or cur > run_end:
                             break
                         ch_bytes = bytes(raw_chunk)
+                        ck = (msg_id, cur)
                         put_chunk_cache(msg_id, cur, ch_bytes)
+                        _release_event(ck)
                         s_cut = first_part_cut if cur == start_chunk else 0
                         e_cut = last_part_cut if cur == end_chunk else len(ch_bytes)
-                        yield ch_bytes[s_cut:e_cut]
+                        out_slice = ch_bytes[s_cut:e_cut]
+                        stream_stats["bytes_streamed"] += len(out_slice)
+                        yield out_slice
                         cur += 1
                 except Exception as stream_err:
                     log.warning(f"Stream retry msg={msg_id} bot={idx}: {stream_err}")
                     msg_cache.pop((idx, msg_id), None)
-                    if cur <= end_chunk:
-                        fresh_msg = await active_cli.get_messages(STORAGE_CHANNEL_ID, msg_id)
+                    if cur <= run_end:
+                        fresh_msg = await cli.get_messages(STORAGE_CHANNEL_ID, msg_id)
                         if fresh_msg and not fresh_msg.empty:
                             msg_cache[(idx, msg_id)] = (time.time(), fresh_msg)
-                            rem2 = (end_chunk - cur) + 1
-                            async for raw_chunk in active_cli.stream_media(fresh_msg, offset=cur, limit=rem2):
-                                if not raw_chunk or cur > end_chunk:
+                            active_msg = fresh_msg
+                            rem2 = (run_end - cur) + 1
+                            async for raw_chunk in cli.stream_media(fresh_msg, offset=cur, limit=rem2):
+                                if not raw_chunk or cur > run_end:
                                     break
                                 ch_bytes = bytes(raw_chunk)
+                                ck = (msg_id, cur)
                                 put_chunk_cache(msg_id, cur, ch_bytes)
+                                _release_event(ck)
                                 s_cut = first_part_cut if cur == start_chunk else 0
                                 e_cut = last_part_cut if cur == end_chunk else len(ch_bytes)
-                                yield ch_bytes[s_cut:e_cut]
+                                out_slice = ch_bytes[s_cut:e_cut]
+                                stream_stats["bytes_streamed"] += len(out_slice)
+                                yield out_slice
                                 cur += 1
+                finally:
+                    _release_all()
 
-            if end_chunk + 1 < total_chunks:
-                asyncio.create_task(prefetch_chunk(msg_id, end_chunk + 1))
+                if cur <= run_end:
+                    break
+
+            # Adaptive Prefetch based on RAM & Active Load
+            if end_chunk + 1 < total_chunks and get_ram_mb() < SOFT_RAM_LIMIT_MB:
+                active_total = sum(client_loads.values())
+                max_soft_load = max(4, len(clients) * 3)
+                if active_total <= max_soft_load:
+                    asyncio.create_task(prefetch_chunk(msg_id, end_chunk + 1))
+                    if is_sequential and end_chunk + 2 < total_chunks and active_total <= max(2, len(clients) * 2):
+                        asyncio.create_task(prefetch_chunk(msg_id, end_chunk + 2))
         except FloodWait as fw:
             client_cooldowns[idx] = time.time() + fw.value + 2
         except Exception as e:
             log.error(f"Stream fatal error msg={msg_id} bot={idx}: {e}")
         finally:
+            _release_all()
             client_loads[idx] = max(0, client_loads.get(idx, 1) - 1)
 
     return StreamingResponse(byte_generator(), status_code=status_code, media_type=mime_type, headers=headers)

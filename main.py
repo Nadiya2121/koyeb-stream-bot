@@ -42,7 +42,7 @@ STORAGE_CHANNEL_ID = int(os.getenv("STORAGE_CHANNEL_ID", "0"))
 ADMIN_IDS = {int(x.strip()) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip().lstrip("-").isdigit()}
 
 SELF_PUBLIC_URL = os.getenv("SELF_PUBLIC_URL", "").rstrip("/")
-WORKER_SECRET = os.getenv("WORKER_SECRET", "change_this_super_secret")
+WORKER_SECRET = os.getenv("WORKER_SECRET", "Nahid270")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "") or WORKER_SECRET
 WORKER_ID = os.getenv("WORKER_ID", "koyeb-1")
 

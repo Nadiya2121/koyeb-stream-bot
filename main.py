@@ -69,9 +69,9 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_publish": False,
     "enable_age_gate": True,
     "age_gate_text": "",
-    "unlock_mode": "direct_play",
-    "ad_timer": 12,
-    "unlock_hours": 12,
+    "unlock_mode": "every_click",  # every_click | ad_unlock | direct_play
+    "ad_timer": 5,
+    "unlock_hours": 1,
     "banner_ad_code": "",
     "native_ad_code": "",
     "popunder_ad_code": "",
@@ -82,6 +82,7 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "hot_ttl_hours": 72,
     "hot_max_mb": 150,
     "backup_msg_id": 0,
+    "last_admin_chat_id": 0,
 }
 
 clients: List[Client] = []
@@ -214,6 +215,14 @@ def db_save_settings(patch: dict[str, Any], backup: bool = True):
     _invalidate_site_caches()
     if backup:
         schedule_cloud_backup()
+
+
+def _remember_admin_chat(chat_id: int):
+    if chat_id <= 0:
+        return
+    cfg = db_get_settings()
+    if int(cfg.get("last_admin_chat_id") or 0) != chat_id:
+        db_save_settings({"last_admin_chat_id": chat_id}, backup=False)
 
 
 def _row_to_video(r: sqlite3.Row) -> dict:
@@ -428,7 +437,6 @@ async def push_cloud_backup():
             except Exception:
                 bio.seek(0)
         sent = await cli.send_document(STORAGE_CHANNEL_ID, document=bio, caption=BACKUP_TAG, disable_notification=True)
-        # IMPORTANT: backup=False prevents infinite loop!
         db_save_settings({"backup_msg_id": sent.id}, backup=False)
         try:
             await sent.pin(disable_notification=True)
@@ -521,12 +529,20 @@ def make_admin_token() -> str:
 
 
 def get_base_url(request: Request) -> str:
-    # Always match the live request Host over HTTPS so Blogger never gets http:// or stale URLs
     host = request.headers.get("x-forwarded-host") or request.headers.get("host") or request.url.netloc
     if host:
         proto = "http" if ("localhost" in host or "127.0.0.1" in host) else "https"
         return f"{proto}://{host}".rstrip("/")
     return SELF_PUBLIC_URL
+
+
+def _parse_direct_links(raw: str) -> list[str]:
+    links = []
+    for part in re.split(r"[\r\n,\s]+", str(raw or "")):
+        u = part.strip()
+        if u.startswith("http://") or u.startswith("https://"):
+            links.append(u)
+    return list(dict.fromkeys(links))
 
 
 def get_ram_mb() -> float:
@@ -974,7 +990,7 @@ async def notify_channels_post(item: dict):
     elif SELF_PUBLIC_URL:
         watch_url = f"{SELF_PUBLIC_URL}/?v={mid}"
 
-    kb = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ Watch Video Now", url=watch_url)]]) if watch_url else None
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("▶️ এখনই দেখুন (Watch Video)", url=watch_url)]]) if watch_url else None
     caption = (
         f"🔥 <b>{title}</b>\n\n"
         f"⏱️ <b>সময়:</b> {dur_s}  •  🎬 <b>Online Stream</b>\n"
@@ -1013,7 +1029,7 @@ def _draft_kb(mid: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("🏷️ ট্যাগ দিন", callback_data=f"drf_tags:{mid}"),
         ],
         [InlineKeyboardButton("🖼️ কাস্টম থাম্বনেইল দিন", callback_data=f"drf_thumb:{mid}")],
-        [InlineKeyboardButton("✅ ব্লগার ও চ্যানেলে পাবলিশ করুন", callback_data=f"drf_pub:{mid}")],
+        [InlineKeyboardButton("✅ ওয়েবসাইট ও চ্যানেলে পাবলিশ করুন", callback_data=f"drf_pub:{mid}")],
         [InlineKeyboardButton("🗑️ বাতিল ও ডিলিট", callback_data=f"drf_del:{mid}")],
     ])
 
@@ -1057,16 +1073,22 @@ async def publish_or_draft_items(items: list[dict], notify_chat_id: int = 0):
     cfg = db_get_settings()
     auto_pub = bool(cfg.get("auto_publish", False))
     cli = clients[0] if clients else None
-    target_admin = notify_chat_id or (next(iter(ADMIN_IDS), 0) if ADMIN_IDS else 0)
+    target_admin = (
+        notify_chat_id
+        or (next(iter(ADMIN_IDS), 0) if ADMIN_IDS else 0)
+        or int(cfg.get("last_admin_chat_id") or 0)
+    )
 
     for it in items:
         if auto_pub or not target_admin or not cli:
             db_upsert_video(it, status="published")
             asyncio.create_task(notify_channels_post(it))
+            log.info(f"Auto-published msg_id={it['msg_id']} (auto_pub={auto_pub})")
         else:
             db_upsert_video(it, status="draft")
             try:
                 await send_draft_preview(cli, target_admin, it)
+                log.info(f"Draft preview sent for msg_id={it['msg_id']} to admin={target_admin}")
             except Exception as e:
                 log.warning(f"Draft preview error (kept as draft in /admin): {e}")
 
@@ -1337,6 +1359,45 @@ async def dm_upload_worker():
 
 # ─────────────────────────── Pyrogram Handlers ───────────────────────────
 
+def _bot_admin_text_and_kb() -> tuple[str, InlineKeyboardMarkup]:
+    cfg = db_get_settings()
+    conn = _db_conn()
+    try:
+        pub_cnt = conn.execute("SELECT COUNT(*) FROM videos WHERE status='published'").fetchone()[0]
+        drf_cnt = conn.execute("SELECT COUNT(*) FROM videos WHERE status='draft'").fetchone()[0]
+    finally:
+        conn.close()
+    ff_status = "✅ Active" if FFMPEG_BIN else "❌ Not Installed"
+    auto_pub = bool(cfg.get("auto_publish", False))
+    mode_map = {
+        "every_click": "🔁 প্রতি ক্লিকে Direct Link",
+        "ad_unlock": "🎬 প্রতি আলাদা ভিডিওতে Direct Link",
+        "direct_play": "▶️ সব ফ্রি প্লে",
+    }
+    umode = mode_map.get(str(cfg.get("unlock_mode") or "every_click"), "🔁 প্রতি ক্লিকে Direct Link")
+    admin_url = f"{SELF_PUBLIC_URL}/admin" if SELF_PUBLIC_URL else "আপনার_সার্ভার_URL/admin"
+    b_url = cfg.get("blogger_url") or "সেট করা নেই (/admin থেকে দিন)"
+    dl_cnt = len(_parse_direct_links(cfg.get("direct_links", "")))
+
+    txt = (
+        f"✅ <b>Stream Hub <code>{html.escape(WORKER_ID)}</code> চালু আছে</b>\n"
+        f"🤖 Bots: <b>{len(clients)}</b> | 🎬 লাইভ: <b>{pub_cnt}</b> | 📝 ড্রাফট: <b>{drf_cnt}</b>\n"
+        f"💾 RAM: <b>{get_ram_mb()} MB</b> | 🎞️ MKV→MP4: {ff_status}\n"
+        f"🔒 <b>প্লে মোড:</b> {umode} ({dl_cnt}টি Direct Link)\n"
+        f"🌐 <b>Blogger:</b> <code>{html.escape(str(b_url))}</code>\n\n"
+        f"⚙️ <b>Web Admin Panel:</b> {html.escape(admin_url)}\n"
+        f"🔑 <b>পাসওয়ার্ড:</b> <code>WORKER_SECRET</code> বা <code>ADMIN_PASSWORD</code>\n\n"
+        f"📦 একসাথে কয়েকটি ছোট ক্লিপ ১ পোস্ট করতে লিখুন: <code>/bundle</code>"
+    )
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            f"{'🟢 Auto-Publish: ON (সরাসরি পোস্ট)' if auto_pub else '📝 Auto-Publish: OFF (আগে জিজ্ঞেস করবে)'}",
+            callback_data="adm_toggle_autopub",
+        )],
+    ])
+    return txt, kb
+
+
 async def start_clients():
     global clients
     await stop_clients()
@@ -1355,8 +1416,10 @@ async def start_clients():
         if i == 0:
             @cli.on_message(filters.chat(STORAGE_CHANNEL_ID) & (filters.video | filters.document))
             async def on_channel_video(_client: Client, message: Message):
-                if copy_in_progress > 0:
-                    await asyncio.sleep(0.35)
+                for _ in range(20):
+                    if copy_in_progress <= 0:
+                        break
+                    await asyncio.sleep(0.25)
                 if message.id in recently_copied_ids:
                     return
                 meta = parse_video_meta(message)
@@ -1378,6 +1441,7 @@ async def start_clients():
                 uid = message.from_user.id if message.from_user else 0
                 if ADMIN_IDS and uid not in ADMIN_IDS:
                     return
+                _remember_admin_chat(message.chat.id)
                 parts = (message.text or "").split(maxsplit=1)
                 custom_title = parts[1].strip()[:120] if len(parts) > 1 else ""
                 bundle_sessions[uid] = {
@@ -1391,6 +1455,7 @@ async def start_clients():
                 uid = message.from_user.id if message.from_user else 0
                 if ADMIN_IDS and uid not in ADMIN_IDS:
                     return
+                _remember_admin_chat(message.chat.id)
                 sess = bundle_sessions.get(uid)
                 if not sess or not sess["clips"]:
                     await message.reply_text("⚠️ বান্ডেলে এখনো কোনো ভিডিও দেওয়া হয়নি!")
@@ -1400,13 +1465,24 @@ async def start_clients():
                 bundle_sessions.pop(uid, None)
                 await publish_or_draft_items([bundled], notify_chat_id=message.chat.id)
 
-            @cli.on_callback_query(filters.regex(r"^(bnd_|drf_)"))
+            @cli.on_callback_query(filters.regex(r"^(bnd_|drf_|adm_)"))
             async def cb_actions(client: Client, call: CallbackQuery):
                 uid = call.from_user.id if call.from_user else 0
                 if ADMIN_IDS and uid not in ADMIN_IDS:
                     await call.answer("Admin only", show_alert=True)
                     return
                 data = call.data or ""
+
+                if data == "adm_toggle_autopub":
+                    cur = bool(db_get_settings().get("auto_publish", False))
+                    db_save_settings({"auto_publish": not cur})
+                    txt, kb = _bot_admin_text_and_kb()
+                    try:
+                        await call.message.edit_text(txt, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
+                    except Exception:
+                        pass
+                    await call.answer("✅ আপডেট হয়েছে!")
+                    return
 
                 if data == "bnd_cancel":
                     bundle_sessions.pop(uid, None)
@@ -1462,7 +1538,7 @@ async def start_clients():
                     cfg = db_get_settings()
                     b_url = str(cfg.get("blogger_url") or "").strip().rstrip("/")
                     live_link = f"{b_url}?v={mid}" if b_url.startswith("http") else ""
-                    link_line = f"\n🔗 <a href='{html.escape(live_link)}'>Blogger-এ দেখুন</a>" if live_link else ""
+                    link_line = f"\n🔗 <a href='{html.escape(live_link)}'>ওয়েবসাইটে দেখুন</a>" if live_link else ""
                     done_txt = f"✅ <b>পাবলিশ সম্পন্ন!</b>\n🎬 {html.escape(vdoc['title'])}{link_line}"
                     try:
                         if call.message.photo:
@@ -1510,6 +1586,7 @@ async def start_clients():
                     return
                 if not _get_media(message):
                     return
+                _remember_admin_chat(message.chat.id)
 
                 is_bundle = uid in bundle_sessions
                 if not is_bundle:
@@ -1570,25 +1647,9 @@ async def start_clients():
                 if ADMIN_IDS and uid not in ADMIN_IDS:
                     await message.reply_text("🎬 এই বটটি শুধুমাত্র ভিডিও স্ট্রিমিংয়ের জন্য ব্যবহৃত হয়।")
                     return
-                cfg = db_get_settings()
-                conn = _db_conn()
-                try:
-                    tot = conn.execute("SELECT COUNT(*) FROM videos WHERE status='published'").fetchone()[0]
-                finally:
-                    conn.close()
-                ff_status = "✅ Active" if FFMPEG_BIN else "❌ Not Installed"
-                admin_url = f"{SELF_PUBLIC_URL}/admin" if SELF_PUBLIC_URL else "আপনার_সার্ভার_URL/admin"
-                b_url = cfg.get("blogger_url") or "সেট করা নেই (/admin থেকে সেট করুন)"
-                await message.reply_text(
-                    f"✅ <b>Stream Hub <code>{html.escape(WORKER_ID)}</code> Active</b>\n"
-                    f"🤖 Bots: <b>{len(clients)}</b> | 🎬 Published: <b>{tot}</b> | 💾 RAM: <b>{get_ram_mb()} MB</b>\n"
-                    f"🎞️ MKV→MP4: {ff_status} | ⏱️ Uptime: <b>{int(time.time() - start_time)}s</b>\n\n"
-                    f"🌐 <b>Blogger:</b> <code>{html.escape(str(b_url))}</code>\n"
-                    f"⚙️ <b>Web Admin Panel:</b> {html.escape(admin_url)}\n"
-                    f"🔑 <b>Admin Password:</b> <code>WORKER_SECRET</code> বা <code>ADMIN_PASSWORD</code>\n\n"
-                    f"📦 একসাথে ছোট ক্লিপ ১ পোস্ট করতে লিখুন: <code>/bundle</code>",
-                    parse_mode=enums.ParseMode.HTML,
-                )
+                _remember_admin_chat(message.chat.id)
+                txt, kb = _bot_admin_text_and_kb()
+                await message.reply_text(txt, parse_mode=enums.ParseMode.HTML, reply_markup=kb)
 
         await cli.start()
         new_clients.append(cli)
@@ -1782,15 +1843,26 @@ async def site_feed(
             "parts_count": len(v["parts"]) if v["parts"] else 1,
         }
 
-    direct_list = [u.strip() for u in str(cfg.get("direct_links") or "").splitlines() if u.strip().startswith("http")]
+    direct_list = _parse_direct_links(cfg.get("direct_links", ""))
+    raw_mode = str(cfg.get("unlock_mode") or "every_click")
+    if raw_mode == "every_click":
+        site_unlock_mode = "ad_unlock"
+        site_unlock_hours = 0
+    elif raw_mode == "ad_unlock":
+        site_unlock_mode = "ad_unlock"
+        site_unlock_hours = max(1, int(cfg.get("unlock_hours") or 1))
+    else:
+        site_unlock_mode = "direct_play"
+        site_unlock_hours = 0
+
     res = {
         "ok": True,
         "site_title": cfg.get("site_title") or "VIP Stream Hub",
         "enable_age_gate": bool(cfg.get("enable_age_gate", True)),
         "age_gate_text": cfg.get("age_gate_text") or "",
-        "unlock_mode": cfg.get("unlock_mode") or "direct_play",
-        "ad_timer": max(3, int(cfg.get("ad_timer") or 12)),
-        "unlock_hours": max(1, int(cfg.get("unlock_hours") or 12)),
+        "unlock_mode": site_unlock_mode,
+        "ad_timer": max(2, int(cfg.get("ad_timer") or 5)),
+        "unlock_hours": site_unlock_hours,
         "banner_ad_code": cfg.get("banner_ad_code") or "",
         "native_ad_code": cfg.get("native_ad_code") or "",
         "popunder_ad_code": cfg.get("popunder_ad_code") or "",
@@ -2075,7 +2147,7 @@ async def api_admin_login(request: Request):
     body = await request.json()
     pwd = str(body.get("password") or "")
     if not hmac.compare_digest(pwd, ADMIN_PASSWORD):
-        raise HTTPException(403, "Wrong password")
+        raise HTTPException(403, "পাসওয়ার্ড ভুল হয়েছে!")
     return {"ok": True, "token": make_admin_token()}
 
 
@@ -2092,6 +2164,7 @@ async def api_admin_state(x_admin_token: str = Header("")):
         "ok": True,
         "settings": cfg,
         "videos": vids,
+        "direct_links_count": len(_parse_direct_links(cfg.get("direct_links", ""))),
         "health": {
             "bots_connected": sum(1 for c in clients if getattr(c, "is_connected", False)),
             "bots_total": len(clients),
@@ -2185,7 +2258,7 @@ async def api_admin_action(request: Request, x_admin_token: str = Header("")):
         s_id = int(body.get("start_id") or 1)
         e_id = int(body.get("end_id") or 150)
         if e_id < s_id or (e_id - s_id) > 600:
-            raise HTTPException(400, "Max 600 messages per sync")
+            raise HTTPException(400, "একবারে সর্বোচ্চ ৬০০ মেসেজ সিঙ্ক করা যায়")
         async with sync_lock:
             _, cli = pick_client()
             synced = 0
@@ -2221,97 +2294,124 @@ ADMIN_PANEL_HTML = r"""<!DOCTYPE html>
   :root{--bg:#080b12;--card:#111827;--bd:#1f2937;--tx:#f8fafc;--ac:#f43f5e;}
   *{box-sizing:border-box;font-family:system-ui,-apple-system,sans-serif;}
   body{margin:0;background:var(--bg);color:var(--tx);padding:14px;max-width:860px;margin-inline:auto;}
-  .card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:14px;margin-bottom:14px;}
-  h2,h3{margin:0 0 10px;}
-  label{display:block;font-size:12px;font-weight:700;margin:10px 0 4px;opacity:.85;}
-  input,textarea,select{width:100%;padding:9px 11px;border-radius:10px;border:1px solid var(--bd);background:#0b1120;color:var(--tx);font-size:13px;}
-  textarea{min-height:68px;font-family:monospace;font-size:12px;}
+  .card{background:var(--card);border:1px solid var(--bd);border-radius:16px;padding:15px;margin-bottom:14px;}
+  h2,h3{margin:0 0 8px;}
+  label{display:block;font-size:12.5px;font-weight:800;margin:12px 0 3px;color:#f1f5f9;}
+  .hint{font-size:11px;color:#94a3b8;margin-bottom:5px;line-height:1.4;}
+  input,textarea,select{width:100%;padding:10px 11px;border-radius:10px;border:1px solid var(--bd);background:#0b1120;color:var(--tx);font-size:13px;}
+  textarea{min-height:70px;font-family:monospace;font-size:12px;}
   .row{display:flex;gap:8px;flex-wrap:wrap;}
   .btn{padding:9px 14px;border:none;border-radius:10px;background:var(--ac);color:#fff;font-weight:800;font-size:12px;cursor:pointer;}
   .btn2{background:#1e293b;border:1px solid #334155;}
   .btn-ok{background:#10b981;}
   .tabs{display:flex;gap:8px;margin-bottom:12px;}
-  .tab{flex:1;padding:10px;border-radius:10px;border:1px solid var(--bd);background:var(--card);color:var(--tx);font-weight:800;cursor:pointer;}
+  .tab{flex:1;padding:11px;border-radius:10px;border:1px solid var(--bd);background:var(--card);color:var(--tx);font-weight:800;cursor:pointer;}
   .tab.active{background:var(--ac);border-color:transparent;}
   .vrow{display:flex;gap:10px;align-items:center;padding:10px;border:1px solid var(--bd);border-radius:12px;margin-bottom:8px;background:#0b1120;}
   .vrow img{width:88px;height:50px;object-fit:cover;border-radius:8px;background:#000;flex-shrink:0;}
-  .chk{display:flex;align-items:center;gap:8px;margin-top:10px;font-size:13px;font-weight:700;}
-  .chk input{width:auto;}
-  #toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:9px 16px;border-radius:99px;font-weight:800;font-size:12px;display:none;z-index:99;}
+  .chk{display:flex;align-items:flex-start;gap:9px;margin-top:12px;font-size:13px;font-weight:700;cursor:pointer;}
+  .chk input{width:18px;height:18px;margin-top:1px;flex-shrink:0;}
+  #toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:#10b981;color:#fff;padding:10px 18px;border-radius:99px;font-weight:800;font-size:12.5px;display:none;z-index:99;}
 </style>
 </head>
 <body>
 <div id="login-box" class="card" style="max-width:380px;margin:60px auto;">
   <h2>🛡️ Stream Hub Admin</h2>
-  <label>Password (WORKER_SECRET / ADMIN_PASSWORD)</label>
-  <input id="pwd" type="password" placeholder="পাসওয়ার্ড দিন...">
-  <button class="btn" style="width:100%;margin-top:12px;" onclick="doLogin()">Login</button>
+  <div class="hint">আপনার Koyeb-এর WORKER_SECRET বা ADMIN_PASSWORD দিয়ে লগইন করুন</div>
+  <label>পাসওয়ার্ড</label>
+  <input id="pwd" type="password" placeholder="পাসওয়ার্ড লিখুন...">
+  <button class="btn" style="width:100%;margin-top:12px;padding:11px;" onclick="doLogin()">🔓 লগইন করুন</button>
 </div>
 
 <div id="app" style="display:none;">
   <div class="card">
     <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
-      <h2 style="margin:0;">🎬 Stream Hub Admin</h2>
-      <button class="btn btn2" onclick="logout()">Logout</button>
+      <h2 style="margin:0;">🎬 Stream Hub কন্ট্রোল প্যানেল</h2>
+      <button class="btn btn2" onclick="logout()">লগআউট</button>
     </div>
-    <div id="health-bar" style="font-size:12px;opacity:.85;margin-top:8px;"></div>
+    <div id="health-bar" style="font-size:12px;opacity:.9;margin-top:8px;line-height:1.5;"></div>
     <div class="row" style="margin-top:10px;">
-      <button class="btn btn2" onclick="syncCh()">📥 Channel Sync</button>
-      <button class="btn btn2" onclick="act('soft-reset')">🔄 Soft Reset</button>
-      <button class="btn btn2" onclick="act('backup')">☁️ Backup Now</button>
-      <button class="btn btn2" onclick="act('hard-restart')">⚡ Restart</button>
+      <button class="btn btn2" onclick="syncCh()">📥 পুরোনো ভিডিও আনুন (Sync)</button>
+      <button class="btn btn2" onclick="act('soft-reset')">🔄 বট রিফ্রেশ</button>
+      <button class="btn btn2" onclick="act('backup')">☁️ ব্যাকআপ সেভ</button>
+      <button class="btn btn2" onclick="act('hard-restart')">⚡ সার্ভার রিস্টার্ট</button>
     </div>
   </div>
 
   <div class="tabs">
-    <button class="tab active" onclick="showTab('vids',this)">🎬 ভিডিওসমূহ</button>
+    <button class="tab active" onclick="showTab('vids',this)">🎬 সব ভিডিও</button>
     <button class="tab" onclick="showTab('set',this)">⚙️ সেটিংস ও অ্যাডস</button>
   </div>
 
   <div id="tab-vids" class="card">
     <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px;">
-      <input id="vsearch" placeholder="ভিডিও খুঁজুন..." style="flex:1;" oninput="renderVids()">
-      <button class="btn" onclick="delAll()">🗑️ Delete All</button>
+      <input id="vsearch" placeholder="🔍 ভিডিওর নাম লিখে খুঁজুন..." style="flex:1;" oninput="renderVids()">
+      <button class="btn" onclick="delAll()">🗑️ সব ডিলিট</button>
     </div>
     <div id="vlist"></div>
   </div>
 
   <div id="tab-set" class="card" style="display:none;">
-    <h3>🌐 ওয়েবসাইট ও চ্যানেল সেটিংস</h3>
-    <label>Site Title</label><input id="s_site_title">
-    <label>Blogger Website URL (যেমন: https://myhub.blogspot.com)</label><input id="s_blogger_url" placeholder="https://yourblog.blogspot.com">
-    <label>📢 Notification Channel IDs (প্রতি লাইনে ১টি: -100... — বটকে এডমিন রাখুন)</label><textarea id="s_notify_channels"></textarea>
-    <label class="chk"><input type="checkbox" id="s_notify_blur_thumb"> চ্যানেল নোটিফিকেশনে ছবি ব্লার (Blur) দেখাবে</label>
-    <label class="chk"><input type="checkbox" id="s_auto_publish"> অটো পাবলিশ (OFF = বটে আগে প্রিভিউ ও OK বাটন দেখাবে)</label>
+    <h3>🌐 ১. ওয়েবসাইট ও টেলিগ্রাম চ্যানেল</h3>
+    <label>ওয়েবসাইটের নাম (Site Title)</label>
+    <input id="s_site_title" placeholder="যেমন: VIP Stream Hub">
 
-    <h3 style="margin-top:18px;">🔞 ১৮+ গেট ও ভিডিও আনলক</h3>
-    <label class="chk"><input type="checkbox" id="s_enable_age_gate"> ১৮+ বয়স ওয়ার্নিং গেট দেখাবে</label>
-    <label>Custom 18+ Warning Text (ফাঁকা রাখলে ডিফল্ট বাংলা)</label><textarea id="s_age_gate_text"></textarea>
-    <label>Unlock Mode</label>
+    <label>Blogger ওয়েবসাইট লিংক (URL)</label>
+    <div class="hint">চ্যানেলের বাটনে ক্লিক করলে ইউজার এই লিংকে যাবে</div>
+    <input id="s_blogger_url" placeholder="https://yourblog.blogspot.com">
+
+    <label>📢 নোটিফিকেশন চ্যানেল ID (প্রতি লাইনে ১টি)</label>
+    <div class="hint">যে চ্যানেলে নতুন ভিডিওর পোস্ট যাবে (বটকে অবশ্যই চ্যানেলের অ্যাডমিন করবেন)</div>
+    <textarea id="s_notify_channels" placeholder="-1001234567890"></textarea>
+
+    <label class="chk"><input type="checkbox" id="s_notify_blur_thumb"> চ্যানেলের ছবি ঝাপসা (Blur) দেখাবে (বন্ধ রাখলে ক্লিয়ার ছবি যাবে)</label>
+    <label class="chk"><input type="checkbox" id="s_auto_publish"> সরাসরি অটো পাবলিশ (বন্ধ রাখলে বটে আগে টাইটেল ও থাম্বনেইল দেওয়ার বাটন আসবে)</label>
+
+    <h3 style="margin-top:20px;">🔒 ২. ভিডিও প্লে ও Direct Link নিয়ম</h3>
+    <label>ভিডিও প্লে করার মোড (Unlock Mode)</label>
+    <div class="hint">কোন নিয়মে ইউজার ভিডিও দেখতে পারবে তা এখান থেকে বেছে নিন</div>
     <select id="s_unlock_mode">
-      <option value="direct_play">Direct Play (ক্লিক করলেই প্লে + পেজে অ্যাড থাকবে)</option>
-      <option value="ad_unlock">Ad Unlock (প্লে করতে গেলে ১টি Direct Link / টাইমার দেখবে)</option>
+      <option value="every_click">🔁 প্রতি ক্লিকেই Direct Link (যেকোনো ভিডিও ক্লিক করলেই অ্যাড খুলবে)</option>
+      <option value="ad_unlock">🎬 প্রতি আলাদা ভিডিওতে ১ বার Direct Link (১টি দেখলে শুধু সেটাই খুলবে)</option>
+      <option value="direct_play">▶️ সব ফ্রি প্লে (Direct Link ছাড়াই সরাসরি চলবে)</option>
     </select>
+
     <div class="row">
-      <div style="flex:1;"><label>Ad Timer (Sec)</label><input type="number" id="s_ad_timer"></div>
-      <div style="flex:1;"><label>Unlock Hours</label><input type="number" id="s_unlock_hours"></div>
+      <div style="flex:1;">
+        <label>কত সেকেন্ড টাইমার (Ad Timer)?</label>
+        <div class="hint">Direct Link খোলার কত সেকেন্ড পর ভিডিও প্লে হবে</div>
+        <input type="number" id="s_ad_timer">
+      </div>
+      <div style="flex:1;">
+        <label>আনলক মেয়াদ (ঘণ্টা)</label>
+        <div class="hint">শুধু ২য় মোডের জন্য (কত ঘণ্টা পর আবার অ্যাড চাইবে)</div>
+        <input type="number" id="s_unlock_hours">
+      </div>
     </div>
 
-    <h3 style="margin-top:18px;">💰 Ads Code (Adsterra / Monetag)</h3>
-    <label>Banner Ad HTML/Script</label><textarea id="s_banner_ad_code"></textarea>
-    <label>Native Ad HTML/Script</label><textarea id="s_native_ad_code"></textarea>
-    <label>Popunder / Social Bar Script</label><textarea id="s_popunder_ad_code"></textarea>
-    <label>Direct Link URLs (প্রতি লাইনে ১টি)</label><textarea id="s_direct_links"></textarea>
-    <label>কয়টি ভিডিও পরপর Native Ad দেখাবে?</label><input type="number" id="s_ad_every_n">
+    <label>🔗 Direct Link URL সমূহ (প্রতি লাইনে ১টি)</label>
+    <div class="hint">একাধিক লিংক বসালে প্রতি ক্লিকে আলাদা আলাদা লিংক ওপেন হবে (বর্তমানে অ্যাক্টিভ: <b id="dl-cnt">0</b> টি)</div>
+    <textarea id="s_direct_links" placeholder="https://link1.com/...&#10;https://link2.com/..."></textarea>
 
-    <h3 style="margin-top:18px;">🔥 Hot-Cache (Litterbox/Uguu)</h3>
-    <label class="chk"><input type="checkbox" id="s_enable_hot_cache"> Auto Hot-Cache চালু</label>
+    <h3 style="margin-top:20px;">🔞 ৩. ১৮+ বয়স সতর্কতা (Age Gate)</h3>
+    <label class="chk"><input type="checkbox" id="s_enable_age_gate"> ওয়েবসাইটে ঢোকার আগে ১৮+ বয়স ওয়ার্নিং দেখাবে</label>
+    <label>কাস্টম ১৮+ মেসেজ (খালি রাখলে ডিফল্ট বাংলা মেসেজ দেখাবে)</label>
+    <textarea id="s_age_gate_text"></textarea>
+
+    <h3 style="margin-top:20px;">💰 ৪. পেজ অ্যাড কোড (Blogger Layout-এ বসালে এখানে খালি রাখুন)</h3>
+    <label>Banner Ad কোড (উপরের ব্যানার)</label><textarea id="s_banner_ad_code"></textarea>
+    <label>Native Ad কোড (নেটিভ ব্যানার)</label><textarea id="s_native_ad_code"></textarea>
+    <label>Popunder / Social Bar কোড</label><textarea id="s_popunder_ad_code"></textarea>
+    <input type="hidden" id="s_ad_every_n" value="4">
+
+    <h3 style="margin-top:20px;">🔥 ৫. স্পিড ও ব্যান্ডউইথ সেভার (Hot-Cache)</h3>
+    <label class="chk"><input type="checkbox" id="s_enable_hot_cache"> Auto Hot-Cache চালু রাখুন (জনপ্রিয় ভিডিও অটো ফাস্ট হোস্টে যাবে)</label>
     <div class="row">
-      <div style="flex:1;"><label>Min Views</label><input type="number" id="s_hot_views_threshold"></div>
-      <div style="flex:1;"><label>TTL Hours</label><input type="number" id="s_hot_ttl_hours"></div>
-      <div style="flex:1;"><label>Max MB</label><input type="number" id="s_hot_max_mb"></div>
+      <div style="flex:1;"><label>কত ভিউয়ে হট-ক্যাশ হবে?</label><input type="number" id="s_hot_views_threshold"></div>
+      <div style="flex:1;"><label>কত ঘণ্টা থাকবে?</label><input type="number" id="s_hot_ttl_hours"></div>
+      <div style="flex:1;"><label>সর্বোচ্চ সাইজ (MB)</label><input type="number" id="s_hot_max_mb"></div>
     </div>
-    <button class="btn btn-ok" style="width:100%;margin-top:14px;padding:12px;" onclick="saveSettings()">💾 Save Settings</button>
+    <button class="btn btn-ok" style="width:100%;margin-top:16px;padding:13px;font-size:14px;" onclick="saveSettings()">💾 সব সেটিংস সেভ করুন</button>
   </div>
 </div>
 
@@ -2332,7 +2432,7 @@ async function api(url, method='GET', body=null){
   const opt = { method, headers: { 'X-Admin-Token': tok } };
   if (body) { opt.headers['Content-Type'] = 'application/json'; opt.body = JSON.stringify(body); }
   const r = await fetch(url, opt);
-  if (r.status === 401) { logout(); throw new Error('Session expired'); }
+  if (r.status === 401) { logout(); throw new Error('আবার লগইন করুন'); }
   const d = await r.json();
   if (!r.ok) throw new Error(d.detail || 'Error');
   return d;
@@ -2342,7 +2442,7 @@ async function doLogin(){
   try {
     const r = await fetch('/api/admin/login', { method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({password:pwd}) });
     const d = await r.json();
-    if (!r.ok) throw new Error(d.detail || 'Wrong password');
+    if (!r.ok) throw new Error(d.detail || 'পাসওয়ার্ড ভুল হয়েছে');
     tok = d.token; localStorage.setItem('vsh_adm_tok', tok);
     loadState();
   } catch(e){ toast(e.message, true); }
@@ -2360,7 +2460,8 @@ async function loadState(){
     document.getElementById('login-box').style.display='none';
     document.getElementById('app').style.display='block';
     const h = state.health;
-    document.getElementById('health-bar').innerHTML = `🤖 Bots: <b>${h.bots_connected}/${h.bots_total}</b> • 💾 RAM: <b>${h.ram_mb} MB</b> • 🎞️ FFmpeg: <b>${h.ffmpeg?'✅':'❌'}</b> • 🎬 Videos: <b>${state.videos.length}</b>`;
+    document.getElementById('health-bar').innerHTML = `🤖 বট চালু: <b>${h.bots_connected}/${h.bots_total}</b> • 💾 RAM: <b>${h.ram_mb} MB</b> • 🎞️ FFmpeg: <b>${h.ffmpeg?'✅':'❌'}</b> • 🎬 মোট ভিডিও: <b>${state.videos.length}</b>`;
+    document.getElementById('dl-cnt').textContent = state.direct_links_count || 0;
     fillSettings(state.settings);
     renderVids();
   } catch(e){ toast(e.message, true); }
@@ -2378,7 +2479,7 @@ async function saveSettings(){
   ['site_title','blogger_url','notify_channels','age_gate_text','unlock_mode','banner_ad_code','native_ad_code','popunder_ad_code','direct_links'].forEach(k => p[k] = document.getElementById('s_'+k).value);
   ['ad_timer','unlock_hours','ad_every_n','hot_views_threshold','hot_ttl_hours','hot_max_mb'].forEach(k => p[k] = Number(document.getElementById('s_'+k).value || 0));
   ['notify_blur_thumb','auto_publish','enable_age_gate','enable_hot_cache'].forEach(k => p[k] = document.getElementById('s_'+k).checked);
-  try { await api('/api/admin/settings','POST',p); toast('✅ Settings saved!'); } catch(e){ toast(e.message,true); }
+  try { await api('/api/admin/settings','POST',p); toast('✅ সব সেটিংস সেভ হয়েছে!'); loadState(); } catch(e){ toast(e.message,true); }
 }
 function renderVids(){
   const q = (document.getElementById('vsearch').value || '').toLowerCase();
@@ -2389,24 +2490,24 @@ function renderVids(){
     d.innerHTML = `
       ${th ? `<img src="${th}">` : '<div style="width:88px;height:50px;background:#000;border-radius:8px;"></div>'}
       <div style="flex:1;min-width:0;">
-        <div style="font-weight:800;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${v.status==='draft'?'📝 [DRAFT] ':''}${v.title}</div>
-        <div style="font-size:11px;opacity:.75;">#${v.msg_id} • 👁 ${v.views} • 👍 ${v.likes} • ${(v.tags||[]).join(', ')}</div>
+        <div style="font-weight:800;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${v.status==='draft'?'📝 [ড্রাফট] ':''}${v.title}</div>
+        <div style="font-size:11px;opacity:.75;">ID #${v.msg_id} • 👁 ${v.views} • 👍 ${v.likes} • ${(v.tags||[]).join(', ')}</div>
         <div class="row" style="margin-top:6px;">
-          ${v.status==='draft'?`<button class="btn btn-ok" onclick="pubVid(${v.msg_id})">✅ Publish</button>`:''}
-          <button class="btn btn2" onclick="editVid(${v.msg_id})">✏️ Edit</button>
-          <button class="btn btn2" onclick="pickThumb(${v.msg_id})">🖼️ Thumb</button>
+          ${v.status==='draft'?`<button class="btn btn-ok" onclick="pubVid(${v.msg_id})">✅ পাবলিশ</button>`:''}
+          <button class="btn btn2" onclick="editVid(${v.msg_id})">✏️ এডিট</button>
+          <button class="btn btn2" onclick="pickThumb(${v.msg_id})">🖼️ ছবি</button>
           <button class="btn" onclick="delVid(${v.msg_id})">🗑️</button>
         </div>
       </div>`;
     box.appendChild(d);
   });
 }
-async function pubVid(id){ await api(`/api/admin/video/${id}/edit`,'POST',{status:'published'}); toast('✅ Published!'); loadState(); }
+async function pubVid(id){ await api(`/api/admin/video/${id}/edit`,'POST',{status:'published'}); toast('✅ পাবলিশ হয়েছে!'); loadState(); }
 async function editVid(id){
   const v = state.videos.find(x => x.msg_id === id);
-  const t = prompt('Title:', v.title); if (t===null) return;
-  const tg = prompt('Tags (comma separated):', (v.tags||[]).join(', ')); if (tg===null) return;
-  await api(`/api/admin/video/${id}/edit`,'POST',{title:t,tags:tg}); toast('✅ Updated!'); loadState();
+  const t = prompt('নতুন টাইটেল:', v.title); if (t===null) return;
+  const tg = prompt('ট্যাগ (কমা দিয়ে):', (v.tags||[]).join(', ')); if (tg===null) return;
+  await api(`/api/admin/video/${id}/edit`,'POST',{title:t,tags:tg}); toast('✅ আপডেট হয়েছে!'); loadState();
 }
 function pickThumb(id){ editThumbId=id; const p=document.getElementById('thpick'); p.value=''; p.click(); }
 document.getElementById('thpick').onchange = e => {
@@ -2419,20 +2520,20 @@ document.getElementById('thpick').onchange = e => {
       cv.width = Math.round(im.width*r); cv.height = Math.round(im.height*r);
       cv.getContext('2d').drawImage(im,0,0,cv.width,cv.height);
       await api(`/api/admin/video/${editThumbId}/thumb`,'POST',{photo_base64:cv.toDataURL('image/jpeg',0.85)});
-      toast('✅ Thumb updated!'); loadState();
+      toast('✅ থাম্বনেইল আপডেট হয়েছে!'); loadState();
     };
     im.src = ev.target.result;
   };
   rd.readAsDataURL(f);
 };
-async function delVid(id){ if(!confirm('Delete video?'))return; await api(`/api/admin/video/${id}/delete`,'POST',{}); toast('🗑️ Deleted'); loadState(); }
-async function delAll(){ if(!confirm('Delete ALL videos?'))return; await api('/api/admin/delete-all','POST',{}); toast('🗑️ All deleted'); loadState(); }
-async function act(a){ await api('/api/admin/action','POST',{action:a}); toast('✅ Done: '+a); }
+async function delVid(id){ if(!confirm('ভিডিওটি ডিলিট করবেন?'))return; await api(`/api/admin/video/${id}/delete`,'POST',{}); toast('🗑️ ডিলিট হয়েছে'); loadState(); }
+async function delAll(){ if(!confirm('সতর্কতা: সব ভিডিও ডিলিট করবেন?'))return; await api('/api/admin/delete-all','POST',{}); toast('🗑️ সব ডিলিট হয়েছে'); loadState(); }
+async function act(a){ await api('/api/admin/action','POST',{action:a}); toast('✅ সম্পন্ন হয়েছে'); }
 async function syncCh(){
-  const s=prompt('Start Msg ID:','1'); if(!s)return;
-  const e=prompt('End Msg ID:',String(Number(s)+150)); if(!e)return;
+  const s=prompt('শুরুর Message ID:','1'); if(!s)return;
+  const e=prompt('শেষের Message ID:',String(Number(s)+150)); if(!e)return;
   const r = await api('/api/admin/action','POST',{action:'backfill',start_id:Number(s),end_id:Number(e)});
-  toast('✅ Synced: '+(r.synced||0)); loadState();
+  toast('✅ সিঙ্ক সম্পন্ন: '+(r.synced||0)+' টি'); loadState();
 }
 if (tok) loadState();
 </script>
